@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "retogo-agent-plugins",
+  "description": "Portable plugins and skills for coding agents",
+  "owner": {
+    "name": "retogo"
+  },
+  "metadata": {
+    "pluginRoot": "./plugins"
+  },
+  "plugins": [
+    {
+      "name": "installing-agent-extensions",
+      "version": "0.1.0",
+      "description": "Install published skills, MCP servers, and plugins into Claude Code, Codex CLI, Antigravity CLI, Muse Code, and Grok Build with each CLI's native commands.",
+      "source": "./plugins/installing-agent-extensions"
+    }
+  ]
+}

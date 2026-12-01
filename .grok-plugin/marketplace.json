@@ -1,0 +1,16 @@
+{
+  "name": "retogo-agent-plugins",
+  "repository": "https://github.com/retogo/agent-plugins",
+  "plugins": [
+    {
+      "name": "installing-agent-extensions",
+      "version": "0.1.0",
+      "description": "Install published skills, MCP servers, and plugins into Claude Code, Codex CLI, Antigravity CLI, Muse Code, and Grok Build with each CLI's native commands.",
+      "path": "plugins/installing-agent-extensions",
+      "source": {
+        "type": "local",
+        "path": "./plugins/installing-agent-extensions"
+      }
+    }
+  ]
+}

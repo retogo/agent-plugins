@@ -1,0 +1,91 @@
+# agent-plugins
+
+複数のコーディングエージェント（**Claude Code**, **Codex CLI**, **Antigravity CLI**, **Grok Build**, **Muse Code**）および **`npx skills`** で共通利用できるプラグイン＆スキル集です。
+
+## 収録プラグイン・スキル
+
+| プラグイン                                                             | 含まれるスキル                | 概要                                                                                         |
+| :--------------------------------------------------------------------- | :---------------------------- | :------------------------------------------------------------------------------------------- |
+| [`installing-agent-extensions`](./plugins/installing-agent-extensions) | `installing-agent-extensions` | 公開されている skill・MCP・plugin を、各エージェントの公式コマンドでまとめてインストールする |
+
+---
+
+## インストール方法
+
+### 1. スキル単体として導入（`npx skills`）
+
+プラグイン丸ごとではなく、必要なスキル単体だけを導入したい場合：
+
+```bash
+# 対話形式でスキルを選択して導入
+npx skills add retogo/agent-plugins
+
+# スキル名を指定してピンポイント導入（グローバル環境へ）
+npx skills add retogo/agent-plugins --skill <skill-name> -g
+```
+
+### 2. 各 CLI の Plugin / Marketplace として導入
+
+#### Antigravity CLI (`agy`)
+
+```bash
+agy plugin install https://github.com/retogo/agent-plugins/tree/main/plugins/<plugin-name>
+```
+
+#### Codex CLI (`codex`)
+
+```bash
+codex plugin marketplace add https://github.com/retogo/agent-plugins.git
+```
+
+#### Grok Build (`grok`)
+
+```bash
+grok plugin marketplace add https://github.com/retogo/agent-plugins.git
+```
+
+#### Claude Code (`claude`)
+
+```text
+/plugin marketplace add retogo/agent-plugins
+/plugin install <plugin-name>@retogo-agent-plugins
+```
+
+#### Muse Code (`muse`)
+
+`npx skills add retogo/agent-plugins -g` で `~/.agents/skills/`（または `.claude/skills/`）に配置すると自動認識されます。
+
+---
+
+## ディレクトリ設計とルート定義ファイルについて
+
+各コーディングエージェント CLI がリポジトリルートからマーケットプレイス定義を自動検出できるよう、ルート固定パスのカタログファイルをすべて揃えています。
+
+```text
+agent-plugins/
+├── marketplace.json                 # [自動生成] Antigravity 向けカタログ
+├── .agents/plugins/marketplace.json # [自動生成] Codex CLI 向けカタログ
+├── .grok-plugin/marketplace.json    # [自動生成] Grok Build 向けカタログ
+├── .claude-plugin/marketplace.json  # [自動生成] Claude Code / npx skills 向けカタログ
+├── plugins/                         # 【唯一の実体】手動編集するプラグイン・スキル群
+│   └── <plugin-name>/
+│       ├── plugin.json              # プラグイン定義の正本
+│       └── skills/<skill-name>/
+│           └── SKILL.md
+└── scripts/
+    ├── sync_marketplace.py          # plugins/*/plugin.json から上記4カタログを一括生成
+    └── validate.py                  # フロントマター・スキーマ・リンク切れ検証
+```
+
+### 開発・更新フロー
+
+`plugins/` 配下を編集したら、以下のコマンドでカタログの再生成とバリデーションを実行してください。
+
+```bash
+python3 scripts/sync_marketplace.py
+python3 scripts/validate.py
+```
+
+## License
+
+[MIT](./LICENSE)

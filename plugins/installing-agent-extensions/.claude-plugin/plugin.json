@@ -1,0 +1,19 @@
+{
+  "name": "installing-agent-extensions",
+  "version": "0.1.0",
+  "description": "Install published skills, MCP servers, and plugins into Claude Code, Codex CLI, Antigravity CLI, Muse Code, and Grok Build with each CLI's native commands.",
+  "author": {
+    "name": "retogo"
+  },
+  "keywords": [
+    "install",
+    "skills",
+    "mcp",
+    "plugins",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "muse-code",
+    "grok-build"
+  ]
+}
