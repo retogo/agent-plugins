@@ -36,6 +36,7 @@ agy plugin install https://github.com/retogo/agent-plugins/tree/main/plugins/<pl
 
 ```bash
 codex plugin marketplace add https://github.com/retogo/agent-plugins.git
+codex plugin add <plugin-name>@retogo-agent-plugins
 ```
 
 #### Grok Build (`grok`)
@@ -53,37 +54,39 @@ grok plugin marketplace add https://github.com/retogo/agent-plugins.git
 
 #### Muse Code (`muse`)
 
-`npx skills add retogo/agent-plugins -g` で `~/.agents/skills/`（または `.claude/skills/`）に配置すると自動認識されます。
+```bash
+muse plugins marketplace add retogo-agent-plugins https://github.com/retogo/agent-plugins.git
+muse plugins install <plugin-name>@retogo-agent-plugins
+```
 
 ---
 
 ## ディレクトリ設計とルート定義ファイルについて
 
-各コーディングエージェント CLI がリポジトリルートからマーケットプレイス定義を自動検出できるよう、ルート固定パスのカタログファイルをすべて揃えています。
+カタログとマニフェストは Claude Code 形式だけを置いています。Claude Code・Codex CLI・Antigravity CLI・Grok Build・Muse Code のいずれも、この形式を読んでインストールできます。
 
 ```text
 agent-plugins/
-├── marketplace.json                 # [自動生成] Antigravity 向けカタログ
-├── .agents/plugins/marketplace.json # [自動生成] Codex CLI 向けカタログ
-├── .grok-plugin/marketplace.json    # [自動生成] Grok Build 向けカタログ
-├── .claude-plugin/marketplace.json  # [自動生成] Claude Code / npx skills 向けカタログ
+├── .claude-plugin/marketplace.json  # [自動生成] マーケットプレイスのカタログ
 ├── plugins/                         # 【唯一の実体】手動編集するプラグイン・スキル群
 │   └── <plugin-name>/
-│       ├── plugin.json              # プラグイン定義の正本
+│       ├── .claude-plugin/plugin.json  # プラグイン定義の正本
 │       └── skills/<skill-name>/
 │           └── SKILL.md
-└── scripts/
-    ├── sync_marketplace.py          # plugins/*/plugin.json から上記4カタログを一括生成
-    └── validate.py                  # フロントマター・スキーマ・リンク切れ検証
+├── scripts/
+│   ├── sync_marketplace.py          # plugins/*/.claude-plugin/plugin.json からカタログを生成
+│   └── validate.py                  # フロントマター・スキーマ・リンク切れ検証
+└── tests/                           # scripts/ のテスト
 ```
 
 ### 開発・更新フロー
 
-`plugins/` 配下を編集したら、以下のコマンドでカタログの再生成とバリデーションを実行してください。
+`plugins/` 配下を編集したら、以下のコマンドでカタログの再生成・バリデーション・テストを実行してください。
 
 ```bash
 python3 scripts/sync_marketplace.py
 python3 scripts/validate.py
+python3 -m unittest discover -s tests
 ```
 
 ## License

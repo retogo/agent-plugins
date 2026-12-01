@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Generate marketplace catalog manifests for all target coding agent CLIs.
+"""Generate the marketplace catalog from each plugin's Claude Code manifest.
 
-Scans `plugins/*/plugin.json` as the single source of truth and writes:
-  - ./marketplace.json                    (Antigravity CLI)
-  - ./.agents/plugins/marketplace.json    (Codex CLI)
-  - ./.grok-plugin/marketplace.json       (Grok Build)
-  - ./.claude-plugin/marketplace.json     (Claude Code / npx skills)
-  - ./plugins/*/.claude-plugin/plugin.json (Claude Code 形式のマニフェスト。Muse が読む)
+Reads `plugins/*/.claude-plugin/plugin.json` and writes `./.claude-plugin/marketplace.json`.
+Claude Code, Codex CLI, Antigravity CLI, Grok Build, and Muse Code all read this one
+Claude Code format catalog and manifest.
 """
 
 from __future__ import annotations
@@ -18,94 +15,25 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-REPO_SLUG = "retogo/agent-plugins"
-REPO_URL = f"https://github.com/{REPO_SLUG}"
+PLUGINS_DIR = REPO_ROOT / "plugins"
+MARKETPLACE_PATH = REPO_ROOT / ".claude-plugin" / "marketplace.json"
+MANIFEST_RELATIVE_PATH = Path(".claude-plugin") / "plugin.json"
+DEFAULT_VERSION = "0.1.0"
 
 
-def load_plugins() -> list[dict[str, Any]]:
-    plugins_dir = REPO_ROOT / "plugins"
+def load_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
     if not plugins_dir.exists():
         return []
 
     plugins: list[dict[str, Any]] = []
     for plugin_dir in sorted(p for p in plugins_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        manifest_path = plugin_dir / "plugin.json"
+        manifest_path = plugin_dir / MANIFEST_RELATIVE_PATH
         if not manifest_path.exists():
             continue
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        data["_dir_name"] = plugin_dir.name
         data["_rel_path"] = f"plugins/{plugin_dir.name}"
         plugins.append(data)
     return plugins
-
-
-def build_antigravity_marketplace(plugins: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "$schema": "https://antigravity.google/schemas/v1/marketplace.json",
-        "name": "retogo-agent-plugins",
-        "repository": REPO_URL,
-        "plugins": [
-            {
-                "name": p["name"],
-                "displayName": p.get("displayName", p["name"]),
-                "version": p.get("version", "0.1.0"),
-                "path": p["_rel_path"],
-                "category": p.get("category", "Developer Tools"),
-                "description": p.get("description", ""),
-            }
-            for p in plugins
-        ],
-    }
-
-
-def build_codex_marketplace(plugins: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "name": "retogo-agent-plugins",
-        "interface": {
-            "displayName": "retogo Agent Plugins",
-        },
-        "plugins": [
-            {
-                "name": p["name"],
-                "description": p.get("description", ""),
-                "category": p.get("category", "Productivity"),
-                "interface": {
-                    "displayName": p.get("displayName", p["name"]),
-                },
-                "source": {
-                    "source": "local",
-                    "path": f"./{p['_rel_path']}",
-                },
-                "policy": {
-                    "installation": "AVAILABLE",
-                    "authentication": "ON_INSTALL",
-                },
-            }
-            for p in plugins
-        ],
-    }
-
-
-def build_grok_marketplace(plugins: list[dict[str, Any]]) -> dict[str, Any]:
-    entries: list[dict[str, Any]] = []
-    for p in plugins:
-        entry: dict[str, Any] = {
-            "name": p["name"],
-            "version": p.get("version", "0.1.0"),
-            "description": p.get("description", ""),
-            "path": p["_rel_path"],
-            "source": {
-                "type": "local",
-                "path": f"./{p['_rel_path']}",
-            },
-        }
-        entries.append(entry)
-
-    return {
-        "name": "retogo-agent-plugins",
-        "repository": REPO_URL,
-        "plugins": entries,
-    }
 
 
 def build_claude_marketplace(plugins: list[dict[str, Any]]) -> dict[str, Any]:
@@ -122,7 +50,7 @@ def build_claude_marketplace(plugins: list[dict[str, Any]]) -> dict[str, Any]:
         "plugins": [
             {
                 "name": p["name"],
-                "version": p.get("version", "0.1.0"),
+                "version": p.get("version", DEFAULT_VERSION),
                 "description": p.get("description", ""),
                 "source": f"./{p['_rel_path']}",
             }
@@ -131,24 +59,8 @@ def build_claude_marketplace(plugins: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-CLAUDE_PLUGIN_FIELDS = ("name", "version", "description", "author", "homepage", "repository", "license", "keywords")
-
-
-def build_claude_plugin_manifest(plugin: dict[str, Any]) -> dict[str, Any]:
-    return {field: plugin[field] for field in CLAUDE_PLUGIN_FIELDS if field in plugin}
-
-
 def build_targets(plugins: list[dict[str, Any]]) -> dict[Path, dict[str, Any]]:
-    targets: dict[Path, dict[str, Any]] = {
-        REPO_ROOT / "marketplace.json": build_antigravity_marketplace(plugins),
-        REPO_ROOT / ".agents" / "plugins" / "marketplace.json": build_codex_marketplace(plugins),
-        REPO_ROOT / ".grok-plugin" / "marketplace.json": build_grok_marketplace(plugins),
-        REPO_ROOT / ".claude-plugin" / "marketplace.json": build_claude_marketplace(plugins),
-    }
-    # Muse はルートの plugin.json（Antigravity の形式）を読まないため、Claude Code 形式のマニフェストも置く
-    for plugin in plugins:
-        targets[REPO_ROOT / plugin["_rel_path"] / ".claude-plugin" / "plugin.json"] = build_claude_plugin_manifest(plugin)
-    return targets
+    return {MARKETPLACE_PATH: build_claude_marketplace(plugins)}
 
 
 def format_json(data: dict[str, Any]) -> str:
@@ -156,11 +68,11 @@ def format_json(data: dict[str, Any]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync marketplace.json catalogs from plugins/*/plugin.json")
-    parser.add_argument("--check", action="store_true", help="Exit non-zero if any catalog file is out of sync")
+    parser = argparse.ArgumentParser(description="Sync .claude-plugin/marketplace.json from plugins/*/.claude-plugin/plugin.json")
+    parser.add_argument("--check", action="store_true", help="Exit non-zero if the catalog is out of sync")
     args = parser.parse_args()
 
-    targets = build_targets(load_plugins())
+    targets = build_targets(load_plugins(PLUGINS_DIR))
 
     out_of_sync: list[Path] = []
     for path, payload in targets.items():

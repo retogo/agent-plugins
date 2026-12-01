@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_RELATIVE_PATH = Path(".claude-plugin") / "plugin.json"
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
@@ -58,9 +59,9 @@ def validate() -> list[str]:
         if not KEBAB_RE.match(plugin_dir.name):
             errors.append(f"Plugin directory '{plugin_dir.name}' must be lowercase kebab-case.")
 
-        manifest_path = plugin_dir / "plugin.json"
+        manifest_path = plugin_dir / MANIFEST_RELATIVE_PATH
         if not manifest_path.exists():
-            errors.append(f"Missing plugin.json in {plugin_dir.relative_to(REPO_ROOT)}")
+            errors.append(f"Missing {MANIFEST_RELATIVE_PATH} in {plugin_dir.relative_to(REPO_ROOT)}")
             continue
 
         try:
@@ -77,7 +78,7 @@ def validate() -> list[str]:
         if not manifest.get("description"):
             errors.append(f"{manifest_path.relative_to(REPO_ROOT)}: missing 'description'.")
 
-        # Check path safety inside plugin.json string values
+        # Check path safety inside the manifest string values
         for k, v in manifest.items():
             if isinstance(v, str) and ".." in v:
                 errors.append(f"{manifest_path.relative_to(REPO_ROOT)}: field '{k}' contains '..' traversal.")

@@ -6,8 +6,8 @@
 
 1. **Single Source of Truth（唯一の実体）**
    - 手動で作成・編集するプラグインおよびスキルの実体は、必ず `plugins/<plugin-name>/` 配下に配置する。
-   - ルート直下の各種マーケットプレイス定義ファイル（`marketplace.json`, `.agents/plugins/marketplace.json`, `.grok-plugin/marketplace.json`, `.claude-plugin/marketplace.json`）は自動生成ファイルであるため、直接手編集せず `python3 scripts/sync_marketplace.py` で更新する。
-   - プラグイン内の `.claude-plugin/plugin.json` も、`plugins/<plugin-name>/plugin.json` から生成するファイルなので手編集しない。
+   - プラグインの定義は `plugins/<plugin-name>/.claude-plugin/plugin.json` に書く。カタログもマニフェストも Claude Code 形式だけを置き、CLI ごとの形式のファイルは作らない。5つの CLI すべてがこの形式を読むため。
+   - ルートの `.claude-plugin/marketplace.json` は自動生成ファイルであるため、直接手編集せず `python3 scripts/sync_marketplace.py` で更新する。
 
 2. **自己完結性とパス安全性**
    - 各プラグイン（`plugins/<plugin-name>/`）はディレクトリ単体で完結させる。
