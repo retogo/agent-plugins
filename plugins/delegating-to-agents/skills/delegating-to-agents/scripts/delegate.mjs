@@ -19,6 +19,7 @@ import {
   RESUMABLE_STATUSES,
   STATE_SCHEMA_VERSION,
   TERMINAL_STATUSES,
+  WORST_CASE_STOP_MS,
 } from './lib/contract.mjs';
 import { request } from './lib/ipc.mjs';
 import { acquireLock, releaseLocks, writerLockKey } from './lib/locks.mjs';
@@ -36,8 +37,9 @@ import {
 const WORKER = join(dirname(fileURLToPath(import.meta.url)), 'worker.mjs');
 const READY_FD = 3;
 const WORKER_READY_TIMEOUT_MS = 10_000;
-/** Covers the worker's protocol grace, stdin-close grace, SIGTERM grace and SIGKILL wait. */
-const CANCEL_WAIT_MS = 20_000;
+/** Slack for the worker to write its terminal state after the slowest possible stop. */
+const CANCEL_WAIT_MARGIN_MS = 2000;
+const CANCEL_WAIT_MS = WORST_CASE_STOP_MS + CANCEL_WAIT_MARGIN_MS;
 const POLL_MS = 100;
 
 const COMMON_OPTIONS = { 'state-dir': { type: 'string' } };
@@ -295,18 +297,27 @@ async function cmdResume(root, parentJobId, values, env) {
   });
 }
 
-/** Current state plus whether a worker answered. A non-terminal job without a worker is reported as lost. */
+/**
+ * Current state plus whether a worker answered. A non-terminal job is reported as lost only when its
+ * worker pid is gone; an unreachable socket with a live pid stays worker_unreachable.
+ */
 async function observe(root, jobId) {
   const state = readState(root, jobId);
   if (TERMINAL_STATUSES.includes(state.status)) return { job: state, workerAlive: false };
+  let unreachable;
   try {
     const reply = await request(state.worker.socketPath, { op: 'status' });
     if (reply.ok) return { job: reply.job, workerAlive: true };
   } catch (err) {
     if (!(err instanceof DelegateError && err.code === 'worker_unreachable')) throw err;
+    unreachable = err;
   }
   const latest = readState(root, jobId);
   if (TERMINAL_STATUSES.includes(latest.status)) return { job: latest, workerAlive: false };
+  const { pid } = latest.worker;
+  if (unreachable && pid && pidExists(pid)) {
+    throw new DelegateError('worker_unreachable', `${unreachable.message}; worker pid ${pid} still exists`, { pid });
+  }
   return { job: { ...latest, status: 'lost' }, workerAlive: false };
 }
 

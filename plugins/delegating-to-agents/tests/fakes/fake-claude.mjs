@@ -1,5 +1,5 @@
 // Fake `claude -p --input-format stream-json --output-format stream-json`. Behaviour is chosen by prompt keywords.
-import { log, send, onLines, becomeStubborn } from './common.mjs';
+import { log, send, sendTogether, onLines, becomeStubborn } from './common.mjs';
 
 const AGENT = 'claude';
 const argv = process.argv.slice(2);
@@ -45,6 +45,11 @@ async function handlePrompt(text) {
     });
     const behavior = reply.response.response?.behavior;
     result(`decision: ${behavior}`);
+  } else if (text.includes('ASK_AFTER_RESULT')) {
+    sendTogether(() => {
+      result('done before asking');
+      send({ type: 'control_request', request_id: 'perm-late', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} } });
+    });
   } else if (text.includes('STUBBORN')) {
     becomeStubborn(AGENT);
   } else {

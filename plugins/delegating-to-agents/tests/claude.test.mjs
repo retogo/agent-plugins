@@ -114,3 +114,13 @@ test('claude nonzero exit overrides an otherwise successful result', async () =>
   assert.equal(done.status, 'failed');
   assert.equal(done.exitReason, 'child_exit');
 });
+
+test('T30 claude can_use_tool after the result closed stdin is not offered for approval, since no answer can be delivered', async () => {
+  const { json } = sb.start('claude', 'ASK_AFTER_RESULT', ['--mode', 'workspace-write']);
+  const done = await sb.waitTerminal(json.jobId);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.finalText, 'done before asking');
+  const types = sb.events(json.jobId).map((e) => e.type);
+  assert.equal(types.includes('approval_requested'), false);
+  assert.ok(types.includes('approval_unanswerable'));
+});

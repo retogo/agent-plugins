@@ -6,6 +6,7 @@ log(AGENT, { argv: process.argv.slice(2) });
 if (process.argv[2] !== 'acp') process.exit(64);
 
 const STEER_LATENCY_MS = 300;
+const SLOW_PROMPT_MS = 1500;
 let sessionId = null;
 let nextServerId = 500;
 const serverWaiters = new Map();
@@ -52,6 +53,10 @@ async function runPrompt(id, text) {
     update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'secret thinking' } });
     chunk('done: ');
     chunk(text.trim());
+    endPrompt(id);
+  } else if (text.includes('SLOW')) {
+    await delay(SLOW_PROMPT_MS);
+    chunk('slow done');
     endPrompt(id);
   } else if (text.includes('WAIT_STEER')) {
     waitingSteer = id;
@@ -104,6 +109,11 @@ onLines(AGENT, (msg) => {
     case 'session/prompt':
       if (awaitingPermission) {
         replyError(id, -32000, 'busy awaiting permission');
+        break;
+      }
+      if (process.env.FAKE_AGY_REJECT_STEER === '1' && activePrompts.length > 0) {
+        // Rejected late, so several steering prompts can be in flight at once.
+        delay(STEER_LATENCY_MS).then(() => replyError(id, -32000, 'busy with another prompt'));
         break;
       }
       activePrompts.push(id);

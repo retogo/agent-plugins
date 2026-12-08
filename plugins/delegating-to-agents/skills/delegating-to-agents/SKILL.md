@@ -105,6 +105,7 @@ delegate cancel <jobId>   # 終端状態になるまで待ち、最終 state を
 ```
 
 - 停止はプロトコルでの中断 → stdin を閉じる → プロセスグループへの SIGTERM → SIGKILL の順。子プロセスの終了を確認してから終端状態にする。
+- status / result が `worker_unreachable` で終了コード 5 を返したら、socket に届かないが worker の PID は残っている。`lost` とは扱わず、ユーザーに状況を報告する。
 - `lost` のジョブに `cancel` すると、worker の PID と委譲先のプロセスグループが残っていないことを確認できた場合だけ、`lost` を記録してロックを解放する。残っていれば終了コード 5 で止まる。そのプロセスを自分で kill せず、ユーザーに状況を報告する。
 
 ### 8. セッションを再開する

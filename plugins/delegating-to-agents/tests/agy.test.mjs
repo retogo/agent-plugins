@@ -48,6 +48,19 @@ test('T20 agy steer waits for the latest prompt even though the earlier prompt e
   assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'new direction' }]);
 });
 
+test('T20b agy steering prompts in flight together and rejected oldest first leave the original prompt to finish the job', async () => {
+  const env = { FAKE_AGY_REJECT_STEER: '1' };
+  const started = sb.run(['start', '--agent', 'agy', '--cwd', sb.root, '--prompt-file', sb.prompt('SLOW'), ...WRITE], { env });
+  const { jobId } = started.json;
+  await sb.waitStatus(jobId, 'running');
+  for (const text of ['second', 'third']) assert.equal(sb.run(['steer', jobId, '--message-file', sb.prompt(text)]).code, 0);
+  const done = await sb.waitTerminal(jobId, 5000);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.finalText, 'slow done');
+  const rejected = sb.events(jobId).filter((e) => e.type === 'prompt_failed').map((e) => e.payload.epoch);
+  assert.deepEqual(rejected, [2, 3]);
+});
+
 test('T21 agy permission request is relayed, steer is refused meanwhile, allow selects allow_once', async () => {
   const { json } = sb.start('agy', 'APPROVAL', WRITE);
   const waiting = await sb.waitStatus(json.jobId, 'waiting_approval');

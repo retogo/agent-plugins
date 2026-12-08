@@ -78,10 +78,22 @@ export function createAdapter(ctx) {
   child.on('exit', () => rpc.failAll('agy acp exited'));
 
   // Each session/prompt is an epoch. A steering prompt makes earlier prompts return early,
-  // so the job is only finished by the latest epoch that agy accepted.
+  // so the job is only finished by the latest epoch that agy did not reject.
   let latestEpoch = 0;
   /** @type {Map<number, import('../contract.mjs').Outcome>} */
   const settled = new Map();
+  const rejected = new Set();
+
+  function latestStanding() {
+    let epoch = latestEpoch;
+    while (rejected.has(epoch)) epoch -= 1;
+    return epoch;
+  }
+
+  function finishIfLatestSettled() {
+    const epoch = latestStanding();
+    if (settled.has(epoch)) ctx.finish(settled.get(epoch));
+  }
 
   /** @returns {import('../contract.mjs').Outcome} */
   function outcomeFor(result) {
@@ -103,7 +115,7 @@ export function createAdapter(ctx) {
       (result) => {
         ctx.event('prompt_completed', { epoch, stopReason: result.stopReason });
         settled.set(epoch, outcomeFor(result));
-        if (epoch === latestEpoch) ctx.finish(settled.get(epoch));
+        finishIfLatestSettled();
       },
       (err) => {
         ctx.event('prompt_failed', { epoch, message: err.message });
@@ -116,11 +128,9 @@ export function createAdapter(ctx) {
           });
           return;
         }
-        // A rejected steering prompt does not end the job; fall back to the newest epoch still standing.
-        if (epoch === latestEpoch) {
-          latestEpoch = epoch - 1;
-          if (settled.has(latestEpoch)) ctx.finish(settled.get(latestEpoch));
-        }
+        // A rejected steering prompt does not end the job; the newest epoch still standing decides.
+        rejected.add(epoch);
+        finishIfLatestSettled();
       },
     );
   }
@@ -144,12 +154,13 @@ export function createAdapter(ctx) {
       ctx.setSession(sessionId);
       if (job.model) await setConfigOption(session.configOptions, 'model', job.model);
       if (job.effort) await setConfigOption(session.configOptions, 'thought_level', job.effort);
+      if (ctx.stopRequested()) return;
       ctx.setTurn(null);
       sendPrompt(prompt);
     },
 
     async steer(steerText) {
-      if (settled.has(latestEpoch)) throw new DelegateError('invalid_state', 'agy already finished the latest prompt');
+      if (settled.has(latestStanding())) throw new DelegateError('invalid_state', 'agy already finished the latest prompt');
       sendPrompt(steerText);
       return { ack: 'queued' };
     },

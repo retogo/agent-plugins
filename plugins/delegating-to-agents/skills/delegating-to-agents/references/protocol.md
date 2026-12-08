@@ -3,7 +3,7 @@
 ## 構成
 
 - `scripts/delegate.mjs`: CLI。引数を検証し、ロックを取り、state を作って worker を起動する。以降の操作は socket 経由で worker に送る。
-- `scripts/worker.mjs`: ジョブごとに1つの detached プロセス。委譲先 CLI を1つだけ、専用のプロセスグループで起動する。state.json と events.jsonl に書き込むのは worker だけ（例外: `lost` を確定する `cancel`）。
+- `scripts/worker.mjs`: ジョブごとに1つの detached プロセス。委譲先 CLI を1つだけ、専用のプロセスグループで起動する。events.jsonl に書き込むのは worker だけ。state.json も実行中は worker だけが書く。delegate.mjs が書くのは、ジョブ作成時の初期状態、worker が ready になる前に終了したときの `failed`、`cancel` が確定する `lost` の3つに限る。
 - `scripts/lib/adapters/{codex,claude,agy}.mjs`: CLI ごとのプロトコルの違いを吸収する。インターフェースは `lib/contract.mjs` の JSDoc `Adapter` / `AdapterContext`。
 
 ## 保存場所
@@ -26,6 +26,8 @@ starting ─┬─> running <──> waiting_approval
           └──> failed
 (worker が終端状態を書かずに消えた非終端ジョブ) ── status で lost と表示 ── cancel で確認後に lost を記録
 ```
+
+- worker が終端状態を書かずに消え、その PID も残っていない非終端ジョブは、status で `lost` と表示する。socket に届かなくても worker の PID が残っていれば、status / result は `worker_unreachable` で終了コード 5 を返す。
 
 - 終端状態: `completed` / `failed` / `cancelled` / `lost`。終端状態への steer / approve / cancel は終了コード 4。
 - 終端状態は、委譲先のプロセスが終了し、さらにそのプロセスグループが空になったことを確認してから書く。

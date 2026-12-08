@@ -7,8 +7,6 @@ export const AGENTS = /** @type {const} */ (['codex', 'claude', 'agy']);
 export const MODES = /** @type {const} */ (['read-only', 'workspace-write']);
 export const DECISIONS = /** @type {const} */ (['allow', 'deny']);
 
-/** Non-terminal statuses are owned by a live worker. */
-export const ACTIVE_STATUSES = /** @type {const} */ (['starting', 'running', 'waiting_approval', 'cancelling']);
 /** `lost` is reported when a non-terminal job has no reachable worker. */
 /** @type {readonly JobStatus[]} */
 export const TERMINAL_STATUSES = (['completed', 'failed', 'cancelled', 'lost']);
@@ -40,6 +38,24 @@ const EXIT_BY_ERROR_CODE = Object.freeze({
   worker_unreachable: EXIT.UNAVAILABLE,
   internal: EXIT.UNAVAILABLE,
 });
+
+/** How long the worker waits at each step of stopping an agent. */
+export const STOP_TIMINGS_MS = Object.freeze({
+  /** After a protocol cancel, how long the agent gets to wind down on its own. */
+  protocolCancelGrace: 2000,
+  /** After stdin is closed, how long the agent gets to exit before SIGTERM. */
+  exitAfterInputClosed: 2000,
+  sigtermGrace: 2000,
+  sigkillWait: 10_000,
+  /** Lets buffered stdout lines be processed after the process exits. */
+  stdoutDrain: 500,
+});
+/** Longest a stop can take: protocol grace, stdin grace, then SIGTERM/SIGKILL for the leader and again for leftovers. */
+export const WORST_CASE_STOP_MS =
+  STOP_TIMINGS_MS.protocolCancelGrace +
+  STOP_TIMINGS_MS.exitAfterInputClosed +
+  2 * (STOP_TIMINGS_MS.sigtermGrace + STOP_TIMINGS_MS.sigkillWait) +
+  STOP_TIMINGS_MS.stdoutDrain;
 
 export const STATE_SCHEMA_VERSION = 1;
 export const DEFAULT_TIMEOUT_SEC = 3600;
@@ -133,6 +149,7 @@ export class DelegateError extends Error {
  * @property {(req: ApprovalRequest) => void} requestApproval
  * @property {(requestId: string) => void} cancelApproval
  * @property {(outcome: Outcome) => void} finish  Protocol-level completion; the worker then stops the process.
+ * @property {() => boolean} stopRequested  True once cancel or timeout began; the prompt must not be sent after that.
  *
  * @typedef {object} Adapter
  * @property {(prompt: string) => Promise<void>} start

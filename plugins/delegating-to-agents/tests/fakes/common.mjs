@@ -7,8 +7,24 @@ export function log(agent, entry) {
   if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ agent, pid: process.pid, ...entry })}\n`);
 }
 
+let batch = null;
+
 export function send(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+  const line = `${JSON.stringify(msg)}\n`;
+  if (batch) batch.push(line);
+  else process.stdout.write(line);
+}
+
+/** Emit every message `fn` sends in one stdout write, so the reader receives them in a single chunk. */
+export function sendTogether(fn) {
+  batch = [];
+  try {
+    fn();
+  } finally {
+    const out = batch.join('');
+    batch = null;
+    process.stdout.write(out);
+  }
 }
 
 export function onLines(agent, handler) {

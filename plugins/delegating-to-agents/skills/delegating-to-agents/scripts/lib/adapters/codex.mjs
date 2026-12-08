@@ -22,6 +22,8 @@ export function createAdapter(ctx) {
   const messages = [];
   let threadId = null;
   let turnId = null;
+  /** turn/completed can arrive in the same chunk as the turn/start response, before turnId is known. */
+  const completedTurns = new Map();
 
   const rpc = new JsonRpcPeer(child.stdin, {
     header: false,
@@ -37,6 +39,7 @@ export function createAdapter(ctx) {
         case 'turn/completed':
           ctx.event('turn_completed', params);
           if (params.turn?.id === turnId) finishTurn(params.turn);
+          else completedTurns.set(params.turn?.id, params.turn);
           break;
         default:
           ctx.event('notification', { method, params });
@@ -85,6 +88,7 @@ export function createAdapter(ctx) {
         : await rpc.request('thread/start', threadParams);
       threadId = thread.thread.id;
       ctx.setSession(threadId);
+      if (ctx.stopRequested()) return;
       const started = await rpc.request('turn/start', {
         threadId,
         input: textInput(prompt),
@@ -92,6 +96,7 @@ export function createAdapter(ctx) {
       });
       turnId = started.turn.id;
       ctx.setTurn(turnId);
+      if (completedTurns.has(turnId)) finishTurn(completedTurns.get(turnId));
     },
 
     async steer(text) {

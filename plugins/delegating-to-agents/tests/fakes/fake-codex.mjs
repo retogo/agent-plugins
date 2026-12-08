@@ -1,5 +1,5 @@
 // Fake `codex app-server`: JSON-RPC over stdio without the jsonrpc header. Behaviour is chosen by prompt keywords.
-import { log, send, onLines, becomeStubborn } from './common.mjs';
+import { log, send, sendTogether, onLines, becomeStubborn, delay } from './common.mjs';
 
 const AGENT = 'codex';
 log(AGENT, { argv: process.argv.slice(2) });
@@ -10,7 +10,7 @@ if (process.argv[2] !== 'app-server') {
 
 let threadId = null;
 let turnSeq = 0;
-let turn = null; // { id, scenario }
+let turn = null; // { id }
 let nextServerId = 1000;
 const serverRequests = new Map();
 
@@ -77,6 +77,7 @@ onLines(AGENT, async (msg) => {
       break;
     case 'thread/start':
       threadId = 'thr-new';
+      await delay(Number(process.env.FAKE_CODEX_THREAD_START_DELAY_MS ?? 0));
       send({ id, result: { thread: { id: threadId } } });
       break;
     case 'thread/resume':
@@ -85,9 +86,15 @@ onLines(AGENT, async (msg) => {
       break;
     case 'turn/start': {
       turn = { id: `turn-${++turnSeq}` };
-      send({ id, result: { turn: { id: turn.id, status: 'inProgress', items: [], error: null } } });
-      notify('turn/started', { threadId, turn: { id: turn.id, status: 'inProgress', items: [], error: null } });
-      runTurn(params.input.map((i) => i.text).join('\n'));
+      const text = params.input.map((i) => i.text).join('\n');
+      const startTurn = () => {
+        send({ id, result: { turn: { id: turn.id, status: 'inProgress', items: [], error: null } } });
+        notify('turn/started', { threadId, turn: { id: turn.id, status: 'inProgress', items: [], error: null } });
+        runTurn(text);
+      };
+      // INSTANT: the turn/start response and the whole turn arrive in one chunk.
+      if (text.includes('INSTANT')) sendTogether(startTurn);
+      else startTurn();
       break;
     }
     case 'turn/steer':

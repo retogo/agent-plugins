@@ -70,6 +70,11 @@ export function createAdapter(ctx) {
       controlError(requestId, `unsupported control request: ${request?.subtype}`);
       return;
     }
+    if (inputClosed) {
+      // stdin is already closed after the result, so no answer could ever reach claude.
+      ctx.event('approval_unanswerable', { requestId, request });
+      return;
+    }
     if (INTERACTIVE_TOOLS.has(request.tool_name)) {
       ctx.event('unsupported_request', { subtype: request.subtype, request });
       controlSuccess(requestId, { behavior: 'deny', message: `${request.tool_name} is not available in delegated jobs` });

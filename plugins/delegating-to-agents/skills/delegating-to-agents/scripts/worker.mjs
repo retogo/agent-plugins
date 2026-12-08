@@ -1,21 +1,20 @@
 #!/usr/bin/env node
 // Detached per-job worker: owns one agent process group, the control socket, state.json and events.jsonl.
 import { closeSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
-import { DEPTH_ENV, DelegateError } from './lib/contract.mjs';
+import { DEPTH_ENV, DelegateError, STOP_TIMINGS_MS } from './lib/contract.mjs';
 import { serve } from './lib/ipc.mjs';
 import { releaseLocks } from './lib/locks.mjs';
 import { groupAlive, signalGroup, spawnAgent, waitUntil } from './lib/proc.mjs';
 import { RpcError } from './lib/rpc.mjs';
 import { EventLog, readState, writeState } from './lib/store.mjs';
 const READY_FD = 3;
-/** After a protocol cancel, how long the agent gets to wind down on its own. */
-const PROTOCOL_CANCEL_GRACE_MS = 2000;
-/** After stdin is closed, how long the agent gets to exit before SIGTERM. */
-const EXIT_AFTER_INPUT_CLOSED_MS = 2000;
-const SIGTERM_GRACE_MS = 2000;
-const SIGKILL_WAIT_MS = 10_000;
-/** Lets buffered stdout lines be processed after the process exits. */
-const STDOUT_DRAIN_MS = 500;
+const {
+  protocolCancelGrace: PROTOCOL_CANCEL_GRACE_MS,
+  exitAfterInputClosed: EXIT_AFTER_INPUT_CLOSED_MS,
+  sigtermGrace: SIGTERM_GRACE_MS,
+  sigkillWait: SIGKILL_WAIT_MS,
+  stdoutDrain: STDOUT_DRAIN_MS,
+} = STOP_TIMINGS_MS;
 
 const [root, jobId] = process.argv.slice(2);
 let state = readState(root, jobId);
@@ -105,6 +104,7 @@ const ctx = {
     events.append('approval_withdrawn', { requestId });
   },
   finish: (next) => setOutcome(next),
+  stopRequested: () => Boolean(stopReason) || shuttingDown,
 };
 
 function removePending(requestId) {
@@ -140,27 +140,29 @@ function stop(reason) {
   waitUntil(() => shuttingDown || childExited, PROTOCOL_CANCEL_GRACE_MS).then(() => shutdown());
 }
 
+function signal(pgid, name, extra = {}) {
+  events.append('signal', { signal: name, pgid, ...extra });
+  const failure = signalGroup(pgid, name);
+  if (failure) events.append('signal_failed', { signal: name, pgid, code: failure });
+}
+
 async function terminateProcessGroup() {
   if (!child?.pid) return;
   const pgid = child.pid;
   if (!childExited) {
     adapter.closeInput();
     if (!(await waitUntil(() => childExited, EXIT_AFTER_INPUT_CLOSED_MS))) {
-      events.append('signal', { signal: 'SIGTERM', pgid });
-      signalGroup(pgid, 'SIGTERM');
+      signal(pgid, 'SIGTERM');
       if (!(await waitUntil(() => childExited, SIGTERM_GRACE_MS))) {
-        events.append('signal', { signal: 'SIGKILL', pgid });
-        signalGroup(pgid, 'SIGKILL');
+        signal(pgid, 'SIGKILL');
         await waitUntil(() => childExited, SIGKILL_WAIT_MS);
       }
     }
   }
   if (childExited && groupAlive(pgid)) {
-    events.append('signal', { signal: 'SIGTERM', pgid, leftover: true });
-    signalGroup(pgid, 'SIGTERM');
+    signal(pgid, 'SIGTERM', { leftover: true });
     if (!(await waitUntil(() => !groupAlive(pgid), SIGTERM_GRACE_MS))) {
-      events.append('signal', { signal: 'SIGKILL', pgid, leftover: true });
-      signalGroup(pgid, 'SIGKILL');
+      signal(pgid, 'SIGKILL', { leftover: true });
       await waitUntil(() => !groupAlive(pgid), SIGKILL_WAIT_MS);
     }
   }
@@ -246,8 +248,8 @@ closeSync(READY_FD);
 setTimeout(() => stop('timeout'), state.timeoutSec * 1000);
 try {
   const { createAdapter } = await import(`./lib/adapters/${state.agent}.mjs`);
-  adapter = createAdapter(ctx);
-  await adapter.start(readFileSync(state.paths.prompt, 'utf8'));
+  if (!ctx.stopRequested()) adapter = createAdapter(ctx);
+  await adapter?.start(readFileSync(state.paths.prompt, 'utf8'));
 } catch (err) {
   events.append('start_failed', { message: err.message });
   if (!childExited) setOutcome(adapterStartFailure(err));

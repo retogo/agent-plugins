@@ -38,11 +38,16 @@ export function groupAlive(pgid) {
   }
 }
 
+/**
+ * Signal the whole group. Returns the errno code when the group could not be signalled (e.g. EPERM),
+ * or null when it was signalled or is already gone.
+ */
 export function signalGroup(pgid, signal) {
   try {
     process.kill(-pgid, signal);
+    return null;
   } catch (err) {
-    if (err.code !== 'ESRCH') throw err;
+    return err.code === 'ESRCH' ? null : err.code;
   }
 }
 

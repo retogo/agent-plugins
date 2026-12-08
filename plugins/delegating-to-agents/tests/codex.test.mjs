@@ -184,3 +184,22 @@ test('T12 codex resume reuses the explicit thread in a new read-only job and lea
   assert.equal(refused.code, 4, refused.stdout);
   sb.run(['cancel', running.json.jobId]);
 });
+
+test('T27 codex turn that completes in the same chunk as the turn/start response still finishes the job', async () => {
+  const { json } = sb.start('codex', 'SUCCESS INSTANT');
+  const done = await sb.waitTerminal(json.jobId, 5000);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.finalText, 'done: SUCCESS INSTANT');
+});
+
+test('T28 cancel while the session is still starting never sends the prompt to the agent', async () => {
+  const started = sb.run(['start', '--agent', 'codex', '--cwd', sb.root, '--prompt-file', sb.prompt('SUCCESS too late')], {
+    env: { FAKE_CODEX_THREAD_START_DELAY_MS: '1000' },
+  });
+  const { jobId } = started.json;
+  const cancel = sb.run(['cancel', jobId]);
+  assert.equal(cancel.code, 0, cancel.stdout);
+  assert.equal(cancel.json.job.status, 'cancelled');
+  const promptSent = sb.fakeLog().some((e) => e.recv?.method === 'turn/start' && e.recv.params.input[0].text === 'SUCCESS too late');
+  assert.equal(promptSent, false);
+});

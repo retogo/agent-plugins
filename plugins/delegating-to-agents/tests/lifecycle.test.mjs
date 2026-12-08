@@ -65,6 +65,21 @@ test('T25 dead worker is reported lost; lock is kept until cancel confirms worke
   assert.equal(sb.run(['cancel', next.json.jobId]).code, 0);
 });
 
+test('T29 an unreachable socket with a live worker is reported as unreachable, never as lost', async () => {
+  const { rmSync } = await import('node:fs');
+  const { json } = sb.start('codex', 'HANG');
+  const st = await sb.waitStatus(json.jobId, 'running');
+  rmSync(st.worker.socketPath);
+
+  for (const command of ['status', 'result']) {
+    const res = sb.run([command, json.jobId]);
+    assert.equal(res.code, 5, res.stdout);
+    assert.equal(res.json.error.code, 'worker_unreachable');
+  }
+  assert.ok(isAlive(st.worker.pid));
+  assert.equal(sb.state(json.jobId).status, 'running');
+});
+
 async function waitGrandchild() {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
