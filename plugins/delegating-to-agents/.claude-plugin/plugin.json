@@ -1,6 +1,6 @@
 {
   "name": "delegating-to-agents",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Delegate background work, reviews, steering, approvals, cancellation, and session resume to Codex CLI, Claude Code, and Antigravity CLI through one JSON command interface.",
   "author": {
     "name": "retogo"

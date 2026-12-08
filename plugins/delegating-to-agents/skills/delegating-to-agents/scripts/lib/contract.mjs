@@ -62,7 +62,7 @@ export const DEFAULT_TIMEOUT_SEC = 3600;
 export const MAX_TIMEOUT_SEC = 86_400;
 export const DEPTH_ENV = 'DELEGATING_TO_AGENTS_DEPTH';
 export const CLIENT_NAME = 'delegating-to-agents';
-export const CLIENT_VERSION = '0.1.0';
+export const CLIENT_VERSION = '0.1.1';
 
 export class DelegateError extends Error {
   /**

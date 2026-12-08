@@ -20,7 +20,7 @@ test('T18 agy workspace-write success: ACP session without plan mode, thoughts e
   assert.deepEqual(sb.fakeLog().filter(e => e.agent === 'agy' && e.argv).at(-1).argv, ['acp', '--sandbox']);
   const sent = agyInputs();
   assert.ok(sent.every((m) => m.method === undefined || m.jsonrpc === '2.0'));
-  assert.deepEqual(sent[0].params, { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'delegating-to-agents', version: '0.1.0' } });
+  assert.deepEqual(sent[0].params, { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'delegating-to-agents', version: '0.1.1' } });
   const newSession = sent.find((m) => m.method === 'session/new');
   assert.deepEqual(newSession.params, { cwd: sb.root, mcpServers: [] });
   const prompt = sent.find((m) => m.method === 'session/prompt');
