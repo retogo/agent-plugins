@@ -10,6 +10,9 @@ export class RpcError extends Error {
   }
 }
 
+/** The agent's stdio closed with requests still pending; the process exit, not the protocol, explains why. */
+export class TransportClosedError extends Error {}
+
 export class JsonRpcPeer {
   /**
    * @param {import('node:stream').Writable} stdin
@@ -63,7 +66,7 @@ export class JsonRpcPeer {
   }
 
   failAll(reason) {
-    for (const waiter of this.pending.values()) waiter.reject(new RpcError({ message: reason }));
+    for (const waiter of this.pending.values()) waiter.reject(new TransportClosedError(reason));
     this.pending.clear();
   }
 }

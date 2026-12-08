@@ -182,6 +182,10 @@ function waitWorkerReady(worker) {
       clearTimeout(timer);
       resolveReady(buffer.includes('ready') ? 'ready' : 'exited');
     });
+    worker.once('error', () => {
+      clearTimeout(timer);
+      resolveReady('exited');
+    });
   });
 }
 
@@ -261,6 +265,9 @@ async function spawnJob(root, env, spec, jobId, locks) {
     throw new DelegateError('internal', `worker failed to start for job ${jobId}; see ${paths.stderr}`, { jobId });
   }
   if (readiness === 'timeout') {
+    // Record the pid ourselves if the worker hung before doing so, so status and cancel never treat it as gone.
+    const current = readState(root, jobId);
+    if (!current.worker.pid && worker.pid) writeState(root, { ...current, worker: { ...current.worker, pid: worker.pid } });
     throw new DelegateError('worker_unreachable', `worker for job ${jobId} did not become ready`, { jobId });
   }
   const current = readState(root, jobId);
@@ -291,7 +298,7 @@ async function cmdResume(root, parentJobId, values, env) {
   return launchJob(root, env, {
     ...opts,
     agent: parent.agent,
-    cwd: parent.cwd,
+    cwd: parseCwd(parent.cwd),
     parentJobId,
     resumeSessionId: parent.sessionId,
   });
@@ -325,6 +332,11 @@ async function cmdResult(root, jobId) {
   const { job } = await observe(root, jobId);
   if (!TERMINAL_STATUSES.includes(job.status)) {
     throw new DelegateError('invalid_state', `job ${jobId} is still ${job.status}`, { status: job.status });
+  }
+  if (job.status === 'lost' && readState(root, jobId).status !== 'lost') {
+    throw new DelegateError('invalid_state', `job ${jobId} looks lost but is unconfirmed; run cancel to confirm it first`, {
+      status: job.status,
+    });
   }
   return {
     jobId,
@@ -377,6 +389,8 @@ function pidExists(pid) {
  */
 function closeLostJob(root, jobId) {
   const state = readState(root, jobId);
+  // The worker may have written its terminal state just before it went away.
+  if (TERMINAL_STATUSES.includes(state.status)) return { job: state };
   const { pid, childPgid } = state.worker;
   if (pid && pidExists(pid)) {
     throw new DelegateError('worker_unreachable', `worker socket is unreachable but pid ${pid} still exists; verify it manually`, {
@@ -419,7 +433,11 @@ async function cmdCancel(root, jobId) {
     if (TERMINAL_STATUSES.includes(state.status)) return { job: state };
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
-  return observe(root, jobId);
+  const { job } = await observe(root, jobId);
+  if (TERMINAL_STATUSES.includes(job.status)) return { job };
+  throw new DelegateError('worker_unreachable', `job ${jobId} did not finish within ${CANCEL_WAIT_MS}ms after cancel`, {
+    status: job.status,
+  });
 }
 
 const HANDLERS = {

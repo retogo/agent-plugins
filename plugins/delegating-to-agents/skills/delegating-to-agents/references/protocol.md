@@ -35,10 +35,12 @@ starting ─┬─> running <──> waiting_approval
 
 ## 停止シーケンス
 
-1. 待っている承認要求をすべて取り消す（codex `cancel`、claude `deny`、agy `outcome: cancelled`）。
-2. プロトコルでの中断: codex `turn/interrupt`、claude の control_request `interrupt`、agy の `session/cancel` 通知。
+1. プロトコルでの中断: codex `turn/interrupt`、claude の control_request `interrupt`、agy の `session/cancel` 通知。委譲先が、取り消された承認を中断より先に処理しないよう、承認より先に送る。
+2. 待っている承認要求をすべて取り消す（codex `cancel`、claude `deny`、agy `outcome: cancelled`）。
 3. 2 秒待ってから stdin を閉じ、さらに 2 秒待ってプロセスグループに SIGTERM、2 秒後に SIGKILL。
 4. 通常完了のときも 3 から行い、親が終了した後にグループ内に残ったプロセスにも SIGTERM → SIGKILL を送る。
+
+停止中に来た `cancel` は受け付け、同じ停止の完了を待つ。`cancel` は停止の最悪時間に余裕を足した時間だけ待ち、それでも終端にならなければ `worker_unreachable` を返す。
 
 SIGKILL の後もグループが残った場合は `failed` / `worker_error` とし、ロックは解放せずに残す（手動で確認してから、ロックファイルを扱う）。worker 自身が SIGTERM を受けたときは cancel として扱う。PID だけを根拠に、知らないプロセスを kill することはない。
 
@@ -81,11 +83,12 @@ SIGKILL の後もグループが残った場合は `failed` / `worker_error` と
 ### Antigravity CLI (`agy acp --sandbox`、Agent Client Protocol)
 
 - workspace-write だけに対応する。`session/set_mode plan` や `--settings` の deny を設定しても書き込みが通ることを確認したため、read-only は `unsupported` として起動前に拒否する。
-- `initialize {protocolVersion:1, clientCapabilities:{}}` → `session/new {cwd, mcpServers:[]}`。再開は `agentCapabilities.loadSession` があるときだけ `session/load {sessionId, cwd, mcpServers:[]}` を使い、無ければ `unsupported` で失敗させる。load 中に再生される `session/update` は結果に含めない。
-- `--model` / `--effort` は、`configOptions` の category `model` / `thought_level` に一覧として出ている値のときだけ、`session/set_config_option` で設定する。
-- 依頼と steer はどちらも `session/prompt`。steer の送信で前の prompt が先に `end_turn` を返すため、最後に送った prompt（最新の epoch）が終わるまでジョブを完了にしない。受理されなかった steer の prompt は、ジョブを失敗にしない。
+- `initialize {protocolVersion:1, clientCapabilities:{}, clientInfo}` → `session/new {cwd, mcpServers:[]}`。応答の `protocolVersion` が 1 以外なら `unsupported` で失敗させる。再開は `agentCapabilities.loadSession` があるときだけ `session/load {sessionId, cwd, mcpServers:[]}` を使い、無ければ `unsupported` で失敗させる。load 中に再生される `session/update` は結果に含めない。
+- `--model` / `--effort` は、`configOptions` の category `model` / `thought_level` に一覧として出ている値のときだけ、`session/set_config_option` で設定する。一覧はグループ形式でもよい。モデルによって選べる effort が変わるため、effort は `set_config_option` の応答にある最新の `configOptions` で確かめる。
+- `--sandbox` と `mcpServers:[]` は、利用者の agy 設定にある権限ルールと MCP サーバーを無効にしない。ワークスペース内の編集や設定で許可済みの操作は、承認要求を出さずに実行される。
+- 依頼と steer はどちらも `session/prompt`。steer の送信で前の prompt が先に `end_turn` を返すため、最後に送った prompt（最新の epoch）が終わるまでジョブを完了にしない。steer の prompt が、前の prompt の実行中にエラーで返ったときは受理されなかったものとし、ジョブを失敗にしない。前の prompt が返った後のエラーは steer が引き継いだ後の失敗なので、ジョブを `failed` にする。プロセスが終了して返らなかった prompt は、worker が終了コードから `child_exit` と判定する。
 - `session/request_permission` は中継し、`allow_once` / `reject_once` の optionId を返す。fs・terminal などその他の要求には JSON-RPC エラー -32601 を返す。
-- `finalText` は `agent_message_chunk` の text をつないだもの（`agent_thought_chunk` は含めない）。
+- `finalText` は `agent_message_chunk` の text をつないだもの（`agent_thought_chunk` は含めない）。steer ごとの回答は空行で区切る。
 
 ## 検証範囲
 

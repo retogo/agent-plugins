@@ -24,10 +24,15 @@ function readOwner(path) {
   }
 }
 
+/** Variables that make git ignore `-C` and report some other repository, e.g. inside a git hook. */
+const GIT_LOCATION_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'];
+
 /** Writers are serialized per checkout: the canonical git toplevel, or the real cwd outside git. */
 export function writerLockKey(cwd) {
   const real = realpathSync(cwd);
-  const res = spawnSync('git', ['-C', real, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  const env = { ...process.env };
+  for (const name of GIT_LOCATION_ENV) delete env[name];
+  const res = spawnSync('git', ['-C', real, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', env });
   return res.status === 0 ? realpathSync(res.stdout.trim()) : real;
 }
 

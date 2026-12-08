@@ -128,6 +128,8 @@ function stop(reason) {
   stopReason = reason;
   update({ status: 'cancelling', pendingApprovals: [] });
   events.append('stop_requested', { reason });
+  // Cancel the turn first, so the agent never acts on a cancelled approval before it sees the cancel.
+  adapter?.interrupt();
   for (const [requestId, respond] of approvals) {
     approvals.delete(requestId);
     try {
@@ -136,7 +138,6 @@ function stop(reason) {
       events.append('approval_cancel_failed', { requestId, message: err.message });
     }
   }
-  adapter?.interrupt();
   waitUntil(() => shuttingDown || childExited, PROTOCOL_CANCEL_GRACE_MS).then(() => shutdown());
 }
 
@@ -218,7 +219,7 @@ async function handleControl(req) {
       return { requestId: req.requestId, decision: req.decision, status: state.status };
     }
     case 'cancel':
-      if (stopReason || shuttingDown) throw new DelegateError('invalid_state', 'job is already finishing');
+      // A stop already under way (timeout, earlier cancel, normal finish) ends the job; the caller waits for it.
       stop('cancelled');
       return { accepted: true, status: state.status };
     default:
@@ -232,8 +233,13 @@ function adapterStartFailure(err) {
   return failureOutcome('worker_error', err?.message ?? String(err));
 }
 
+/** Exit code when the worker dies during its own shutdown; state stays non-terminal and status reports lost. */
+const SHUTDOWN_FAILURE_EXIT_CODE = 1;
+
 process.on('uncaughtException', (err) => {
   events.append('worker_error', { message: err.stack ?? String(err) });
+  // shutdown() itself failed, so it cannot be retried; leave the job for status and cancel to report as lost.
+  if (shuttingDown) process.exit(SHUTDOWN_FAILURE_EXIT_CODE);
   setOutcome(failureOutcome('worker_error', err.message));
 });
 process.on('SIGTERM', () => stop('cancelled'));

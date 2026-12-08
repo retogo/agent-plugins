@@ -26,8 +26,9 @@ delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mjs" 
 | mode              | 使う場面                                     | 保証                                                                                |
 | ----------------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `read-only`（既定） | レビュー・調査                                 | codex: sandbox `read-only` と承認 `never`。claude: Read/Glob/Grep だけ、MCP 無し       |
-| `workspace-write` | ユーザーが編集を明示的に許可した作業だけ        | Codex の workspace sandbox、Claude の default、agy の terminal sandbox。権限の要求は `approve` に中継される                            |
+| `workspace-write` | ユーザーが編集を明示的に許可した作業だけ        | Codex の workspace sandbox、Claude の default、agy の terminal sandbox。委譲先が権限の確認を求めたときだけ `approve` に中継される |
 
+- workspace-write の claude と agy は、利用者の CLI 設定にある権限ルールと MCP サーバーをそのまま使う。ワークスペース内の編集や、設定で許可済みの操作は、確認なしで実行される。すべての操作が `approve` に来るとは考えない。
 - agy は read-only を強制できないため、`read-only` は起動前に `unsupported`（終了コード 2）で拒否される。agy に頼むのはユーザーが編集を許可した場合だけ。
 - ユーザーが指名した agent をそのまま使う。未導入・認証失敗・非対応でも、別の agent に置き換えない。
 - `--model` と `--effort` は、ユーザーが指定した場合だけ渡す。指定が無ければ各 CLI の既定に任せる。
@@ -35,10 +36,11 @@ delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mjs" 
 
 ### 2. 依頼文をファイルに書いて start する
 
-依頼文はシェルに展開させず、必ずファイルで渡す。
+依頼文はシェルに展開させず、必ずファイルで渡す。ファイルは `mktemp` でジョブごとに作り、他のジョブと共有しない。`--cwd` は絶対パスで渡す。
 
 ```bash
-delegate start --agent codex --cwd "$PWD" --prompt-file /tmp/req.txt [--mode workspace-write] [--timeout-sec 1800]
+req=$(mktemp)   # ここに依頼文を書く
+delegate start --agent codex --cwd "$PWD" --prompt-file "$req" [--mode workspace-write] [--timeout-sec 1800]
 # => {"ok":true,"jobId":"…","status":"starting|running","statePath":"…","eventsPath":"…","stderrPath":"…"}
 ```
 
@@ -65,7 +67,7 @@ delegate status <jobId>   # => {"ok":true,"job":{…state.json…},"workerAlive"
 
 ### 4. 承認を中継する（workspace-write のみ）
 
-`job.pendingApprovals[]` に、委譲先が送ってきた要求の全文（`request`）が入っている。
+`job.pendingApprovals[]` に、委譲先が送ってきた要求の全文（`request`）が入っている。複数件入ることがあり、すべてに答えるまで `waiting_approval` が続く。
 
 1. `request` を読み、ユーザーがすでに許可した範囲に収まるかを判断する。
 2. 収まるなら `allow`、範囲外なら `deny`。判断できなければユーザーに質問する。自分の判断で範囲を広げない。
@@ -81,11 +83,12 @@ delegate approve <jobId> --request-id <requestId> --decision allow|deny
 ### 5. 追加の指示を出す（steer）
 
 ```bash
-delegate steer <jobId> --message-file /tmp/more.txt   # => {"steer":{"ack":"accepted"|"queued", …}}
+more=$(mktemp)   # ここに追加の指示を書く
+delegate steer <jobId> --message-file "$more"   # => {"steer":{"ack":"accepted"|"queued", …}}
 ```
 
 - `accepted`: codex が実行中の turn に受け付けた。`queued`: claude / agy に送ったが、反映のタイミングは委譲先次第。
-- `waiting_approval` 中、終了処理中、終端状態では拒否される（終了コード 4）。
+- `running` のときだけ受け付ける。`starting`、`waiting_approval`、終了処理中、終端状態では拒否される（終了コード 4）。`start` 直後は `starting` のことが多いので、`running` になるのを待ってから送る。
 
 ### 6. 結果を取る
 
@@ -95,7 +98,7 @@ delegate result <jobId>
 ```
 
 - `finalText` は委譲先の回答テキストだけ。思考ログやツール出力は含まない。詳細は `events.jsonl` を見る。
-- 実行中のジョブに使うと終了コード 4 になる。
+- 実行中のジョブと、`cancel` で確定する前の `lost` のジョブに使うと、終了コード 4 になる。
 - 結果はユーザーに要約して伝える。委譲先が編集した内容は自分で差分を確認し、勝手に commit・merge・deploy しない。
 
 ### 7. キャンセル・lost の扱い
@@ -105,17 +108,21 @@ delegate cancel <jobId>   # 終端状態になるまで待ち、最終 state を
 ```
 
 - 停止はプロトコルでの中断 → stdin を閉じる → プロセスグループへの SIGTERM → SIGKILL の順。子プロセスの終了を確認してから終端状態にする。
+- タイムアウトなどで停止が始まっているジョブに `cancel` しても、同じ停止の完了を待って最終 state を返す。待ち時間内に終端にならなければ、終了コード 5 を返す。
 - status / result が `worker_unreachable` で終了コード 5 を返したら、socket に届かないが worker の PID は残っている。`lost` とは扱わず、ユーザーに状況を報告する。
 - `lost` のジョブに `cancel` すると、worker の PID と委譲先のプロセスグループが残っていないことを確認できた場合だけ、`lost` を記録してロックを解放する。残っていれば終了コード 5 で止まる。そのプロセスを自分で kill せず、ユーザーに状況を報告する。
 
 ### 8. セッションを再開する
 
 ```bash
-delegate resume <終了済み jobId> --prompt-file /tmp/next.txt [--mode workspace-write]
+next=$(mktemp)   # ここに次の依頼文を書く
+delegate resume <終了済み jobId> --prompt-file "$next" [--mode workspace-write]
 ```
 
 - 終了済みのジョブ（completed / failed / cancelled）の `sessionId` を引き継いで、新しいジョブを作る。元のジョブの state は変更しない。
-- `--mode` の既定は `read-only`。前回が workspace-write でも、権限は暗黙に引き継がれない。
+- `--mode` の既定は `read-only`。前回が workspace-write でも、権限は暗黙に引き継がれない。agy の再開には `--mode workspace-write` が必要。
+- `--model` と `--effort` も引き継がれない。必要なら再び指定する。
+- `sessionId` が無いジョブや、`lost` のジョブは再開できない（終了コード 4）。親ジョブの cwd が消えていれば終了コード 2 になる。
 - 同じセッションを同時に2つ再開することはできない（終了コード 3）。
 
 ## 終了コード

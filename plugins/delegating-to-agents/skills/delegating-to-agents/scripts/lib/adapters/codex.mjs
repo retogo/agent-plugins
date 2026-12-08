@@ -60,7 +60,8 @@ export function createAdapter(ctx) {
     },
   });
   onJsonLines(child.stdout, (msg) => rpc.handle(msg), (line) => ctx.event('protocol_error', { line }));
-  child.on('exit', () => rpc.failAll('codex app-server exited'));
+  // 'close' fires after stdout is fully read, so no response still in the pipe is failed early.
+  child.on('close', () => rpc.failAll('codex app-server exited'));
 
   function finishTurn(turn) {
     const finalText = messages.length ? messages.join('\n\n') : null;

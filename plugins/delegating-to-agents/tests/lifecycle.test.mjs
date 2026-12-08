@@ -32,6 +32,15 @@ test('T11 timeout interrupts the agent and ends as failed/timeout', async () => 
   assert.ok(sb.events(json.jobId).some((e) => e.type === 'stop_requested' && e.payload.reason === 'timeout'));
 });
 
+test('T11b cancel during a stop already in progress waits for the same stop instead of failing', async () => {
+  const { json } = sb.start('codex', 'STUBBORN', ['--timeout-sec', '1']);
+  await sb.waitStatus(json.jobId, 'cancelling', 5000);
+  const cancel = sb.run(['cancel', json.jobId]);
+  assert.equal(cancel.code, 0, cancel.stdout);
+  assert.equal(cancel.json.job.status, 'failed');
+  assert.equal(cancel.json.job.exitReason, 'timeout');
+});
+
 test('T25 dead worker is reported lost; lock is kept until cancel confirms worker and agent group are gone', async () => {
   const { mkdirSync } = await import('node:fs');
   const dir = `${sb.root}/lost`;
@@ -47,6 +56,9 @@ test('T25 dead worker is reported lost; lock is kept until cancel confirms worke
   assert.equal(status.code, 0);
   assert.equal(status.json.job.status, 'lost');
   assert.equal(status.json.workerAlive, false);
+  const unconfirmed = sb.run(['result', json.jobId]);
+  assert.equal(unconfirmed.code, 4, unconfirmed.stdout);
+  assert.match(unconfirmed.json.error.message, /cancel/);
   assert.equal(startHere().code, 3, 'lock must not be released automatically');
 
   const refused = sb.run(['cancel', json.jobId]);

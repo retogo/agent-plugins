@@ -203,3 +203,17 @@ test('T28 cancel while the session is still starting never sends the prompt to t
   const promptSent = sb.fakeLog().some((e) => e.recv?.method === 'turn/start' && e.recv.params.input[0].text === 'SUCCESS too late');
   assert.equal(promptSent, false);
 });
+
+test('T12b resume after the parent job directory was removed is a usage error naming the missing cwd', async () => {
+  const { mkdirSync, rmSync } = await import('node:fs');
+  const gone = `${sb.root}/gone`;
+  mkdirSync(gone);
+  const first = sb.run(['start', '--agent', 'codex', '--cwd', gone, '--prompt-file', sb.prompt('SUCCESS gone')]);
+  await sb.waitTerminal(first.json.jobId);
+  rmSync(gone, { recursive: true });
+  for (const mode of [[], ['--mode', 'workspace-write']]) {
+    const resumed = sb.run(['resume', first.json.jobId, '--prompt-file', sb.prompt('SUCCESS again'), ...mode]);
+    assert.equal(resumed.code, 2, resumed.stdout);
+    assert.match(resumed.json.error.message, /does not exist/);
+  }
+});

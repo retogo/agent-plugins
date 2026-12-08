@@ -1,6 +1,6 @@
 // Antigravity CLI via `agy acp` (Agent Client Protocol, JSON-RPC 2.0 over stdio). workspace-write only.
-import { CLIENT_NAME, DelegateError } from '../contract.mjs';
-import { JsonRpcPeer, METHOD_NOT_FOUND } from '../rpc.mjs';
+import { CLIENT_NAME, CLIENT_VERSION, DelegateError } from '../contract.mjs';
+import { JsonRpcPeer, METHOD_NOT_FOUND, TransportClosedError } from '../rpc.mjs';
 import { onJsonLines } from '../proc.mjs';
 
 const ACP_PROTOCOL_VERSION = 1;
@@ -14,7 +14,9 @@ function permissionOutcome(options, decision) {
   if (decision === 'cancel') return { outcome: 'cancelled' };
   const kind = OPTION_KIND_BY_DECISION[decision];
   const option = options?.find((o) => o.kind === kind);
-  if (!option) throw new DelegateError('invalid_state', `agy offered no ${kind} option for this request`);
+  if (!option) {
+    throw new DelegateError('invalid_state', `agy offered no ${kind} option for this request; use cancel to stop the job instead`);
+  }
   return { outcome: 'selected', optionId: option.optionId };
 }
 
@@ -28,19 +30,25 @@ export function createAdapter(ctx) {
   const child = ctx.spawn('agy', ['acp', '--sandbox']);
   let sessionId = null;
   let text = '';
+  /** Set when a steering prompt is sent, so its answer starts a new paragraph. */
+  let paragraphBreak = false;
   /** session/load replays history as session/update; none of it belongs to this job's result. */
   let replaying = false;
 
-  /** Only set options agy advertised for this session, and only to values it lists. */
+  /**
+   * Only set options agy advertised for this session, and only to values it lists. Options may be flat
+   * or grouped. Returns the session's options after the change, since one choice can change another's values.
+   */
   async function setConfigOption(configOptions, category, value) {
     const option = configOptions?.find((o) => o.category === category);
     if (!option) throw new DelegateError('unsupported', `agy advertises no ${category} config option`);
-    const values = (option.options ?? []).map((o) => o.value);
+    const values = (option.options ?? []).flatMap((o) => (Array.isArray(o.options) ? o.options : [o])).map((o) => o.value);
     if (!values.includes(value)) {
       throw new DelegateError('unsupported', `agy ${category} "${value}" is not offered; choose one of ${values.join(', ')}`);
     }
-    await rpc.request('session/set_config_option', { sessionId, configId: option.id, value });
+    const res = await rpc.request('session/set_config_option', { sessionId, configId: option.id, value });
     ctx.event('config_option_set', { configId: option.id, value });
+    return res?.configOptions ?? configOptions;
   }
 
   const rpc = new JsonRpcPeer(child.stdin, {
@@ -54,6 +62,8 @@ export function createAdapter(ctx) {
       if (replaying) {
         ctx.event('session_replay', update);
       } else if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+        if (paragraphBreak && text) text += '\n\n';
+        paragraphBreak = false;
         text += update.content.text;
         ctx.event('assistant_delta', { delta: update.content.text });
       } else {
@@ -75,7 +85,8 @@ export function createAdapter(ctx) {
     },
   });
   onJsonLines(child.stdout, (msg) => rpc.handle(msg), (line) => ctx.event('protocol_error', { line }));
-  child.on('exit', () => rpc.failAll('agy acp exited'));
+  // 'close' fires after stdout is fully read, so no response still in the pipe is failed early.
+  child.on('close', () => rpc.failAll('agy acp exited'));
 
   // Each session/prompt is an epoch. A steering prompt makes earlier prompts return early,
   // so the job is only finished by the latest epoch that agy did not reject.
@@ -84,11 +95,14 @@ export function createAdapter(ctx) {
   const settled = new Map();
   const rejected = new Set();
 
-  function latestStanding() {
-    let epoch = latestEpoch;
+  /** Newest epoch at or below `from` that agy did not reject; 0 when there is none. */
+  function standingFrom(from) {
+    let epoch = from;
     while (rejected.has(epoch)) epoch -= 1;
     return epoch;
   }
+
+  const latestStanding = () => standingFrom(latestEpoch);
 
   function finishIfLatestSettled() {
     const epoch = latestStanding();
@@ -100,17 +114,19 @@ export function createAdapter(ctx) {
     if (result.stopReason === 'end_turn') {
       return { status: 'completed', exitReason: 'completed', finalText: text || null, error: null };
     }
+    const interrupted = result.stopReason === 'cancelled';
     return {
       status: 'failed',
-      exitReason: result.stopReason === 'cancelled' ? 'interrupted' : 'agent_error',
+      exitReason: interrupted ? 'interrupted' : 'agent_error',
       finalText: text || null,
-      error: { code: 'agent_error', message: `stopReason ${result.stopReason}` },
+      error: { code: interrupted ? 'interrupted' : 'agent_error', message: `stopReason ${result.stopReason}` },
     };
   }
 
   function sendPrompt(promptText) {
     latestEpoch += 1;
     const epoch = latestEpoch;
+    paragraphBreak = epoch > 1;
     rpc.request('session/prompt', { sessionId, prompt: textPrompt(promptText) }).then(
       (result) => {
         ctx.event('prompt_completed', { epoch, stopReason: result.stopReason });
@@ -119,17 +135,21 @@ export function createAdapter(ctx) {
       },
       (err) => {
         ctx.event('prompt_failed', { epoch, message: err.message });
-        if (epoch === 1) {
-          ctx.finish({
+        // The worker judges a dead process from its exit status.
+        if (err instanceof TransportClosedError) return;
+        // agy refuses a steering prompt while the prompt before it is still running. Once that earlier
+        // prompt has returned, agy took the steer over, so its failure is the job's failure.
+        const previous = standingFrom(epoch - 1);
+        if (previous > 0 && !settled.has(previous)) {
+          rejected.add(epoch);
+        } else {
+          settled.set(epoch, {
             status: 'failed',
             exitReason: 'agent_error',
             finalText: text || null,
             error: { code: 'agent_error', message: err.message },
           });
-          return;
         }
-        // A rejected steering prompt does not end the job; the newest epoch still standing decides.
-        rejected.add(epoch);
         finishIfLatestSettled();
       },
     );
@@ -137,7 +157,15 @@ export function createAdapter(ctx) {
 
   return {
     async start(prompt) {
-      const init = await rpc.request('initialize', { protocolVersion: ACP_PROTOCOL_VERSION, clientCapabilities: {} });
+      const init = await rpc.request('initialize', {
+        protocolVersion: ACP_PROTOCOL_VERSION,
+        clientCapabilities: {},
+        clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
+      });
+      if (init.protocolVersion !== ACP_PROTOCOL_VERSION) {
+        throw new DelegateError('unsupported', `agy answered ACP protocol version ${init.protocolVersion}; only ${ACP_PROTOCOL_VERSION} is supported`);
+      }
+      if (ctx.stopRequested()) return;
       let session;
       if (job.resumeSessionId) {
         if (!init.agentCapabilities?.loadSession) {
@@ -152,8 +180,9 @@ export function createAdapter(ctx) {
         sessionId = session.sessionId;
       }
       ctx.setSession(sessionId);
-      if (job.model) await setConfigOption(session.configOptions, 'model', job.model);
-      if (job.effort) await setConfigOption(session.configOptions, 'thought_level', job.effort);
+      let configOptions = session?.configOptions;
+      if (job.model) configOptions = await setConfigOption(configOptions, 'model', job.model);
+      if (job.effort) await setConfigOption(configOptions, 'thought_level', job.effort);
       if (ctx.stopRequested()) return;
       ctx.setTurn(null);
       sendPrompt(prompt);

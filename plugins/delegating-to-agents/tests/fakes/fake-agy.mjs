@@ -29,13 +29,25 @@ const endPrompt = (id, stopReason = 'end_turn') => {
   reply(id, { stopReason });
 };
 
+const GROUPED = process.env.FAKE_AGY_GROUPED === '1';
+let model = 'm1';
+
+/** FAKE_AGY_GROUPED: thought levels come in option groups, and model m2 adds a `max` level. */
+const thinkingOptions = () => {
+  if (!GROUPED) return [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }];
+  const levels = [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, ...(model === 'm2' ? [{ value: 'max', name: 'Max' }] : [])];
+  return [{ group: 'standard', name: 'Standard', options: levels }];
+};
+
+const configOptions = () => [
+  { id: 'model', name: 'Model', category: 'model', currentValue: model, options: [{ value: 'm1', name: 'M1' }, { value: 'm2', name: 'M2' }] },
+  { id: 'thinking', name: 'Thinking', category: 'thought_level', currentValue: 'low', options: thinkingOptions() },
+];
+
 const sessionResult = () => ({
   sessionId,
   modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] },
-  configOptions: [
-    { id: 'model', name: 'Model', category: 'model', currentValue: 'm1', options: [{ value: 'm1', name: 'M1' }, { value: 'm2', name: 'M2' }] },
-    { id: 'thinking', name: 'Thinking', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
-  ],
+  configOptions: configOptions(),
 });
 
 async function runPrompt(id, text) {
@@ -45,6 +57,12 @@ async function runPrompt(id, text) {
     waitingSteer = null;
     endPrompt(earlier);
     await delay(STEER_LATENCY_MS);
+    if (text.includes('BREAK')) {
+      // The steering prompt was accepted but fails while running.
+      activePrompts.splice(activePrompts.indexOf(id), 1);
+      replyError(id, -32603, 'model quota exceeded');
+      return;
+    }
     chunk(`steered: ${text.trim()}`);
     endPrompt(id);
     return;
@@ -54,10 +72,15 @@ async function runPrompt(id, text) {
     chunk('done: ');
     chunk(text.trim());
     endPrompt(id);
+  } else if (text.includes('CRASH')) {
+    process.exit(3);
   } else if (text.includes('SLOW')) {
     await delay(SLOW_PROMPT_MS);
     chunk('slow done');
     endPrompt(id);
+  } else if (text.includes('TALK_THEN_WAIT')) {
+    chunk('thinking aloud');
+    waitingSteer = id;
   } else if (text.includes('WAIT_STEER')) {
     waitingSteer = id;
   } else if (text.includes('APPROVAL')) {
@@ -88,7 +111,7 @@ onLines(AGENT, (msg) => {
   switch (method) {
     case 'initialize':
       reply(id, {
-        protocolVersion: 1,
+        protocolVersion: Number(process.env.FAKE_AGY_PROTOCOL ?? 1),
         agentCapabilities: { loadSession: process.env.FAKE_AGY_NO_LOAD !== '1', promptCapabilities: {} },
         authMethods: [],
       });
@@ -103,6 +126,9 @@ onLines(AGENT, (msg) => {
       reply(id, sessionResult());
       break;
     case 'session/set_config_option':
+      if (params.configId === 'model') model = params.value;
+      reply(id, GROUPED ? { configOptions: configOptions() } : {});
+      break;
     case 'session/set_mode':
       reply(id, {});
       break;

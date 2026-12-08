@@ -90,3 +90,26 @@ test('T23 concurrent writer starts on the same checkout: exactly one wins', asyn
   assert.ok(results.filter((r) => r.code !== 0).every((r) => r.code === 3));
   assert.equal(sb.run(['cancel', winners[0].json.jobId]).code, 0);
 });
+
+test('T23c the writer lock key comes from --cwd even when GIT_DIR and GIT_WORK_TREE point at another repository', async () => {
+  const { realpathSync } = await import('node:fs');
+  const { SKILL_DIR } = await import('./helpers.mjs');
+  const { writerLockKey } = await import(join(SKILL_DIR, 'scripts', 'lib', 'locks.mjs'));
+  const mine = join(sb.root, 'mine');
+  const other = join(sb.root, 'other');
+  for (const dir of [mine, other]) {
+    mkdirSync(dir);
+    git(dir, 'init', '-q');
+  }
+  const overrides = { GIT_DIR: join(other, '.git'), GIT_WORK_TREE: other };
+  const saved = Object.fromEntries(Object.keys(overrides).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, overrides);
+  try {
+    assert.equal(writerLockKey(mine), realpathSync(mine));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
