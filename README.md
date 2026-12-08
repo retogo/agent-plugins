@@ -7,6 +7,7 @@
 | プラグイン                                                             | 含まれるスキル                | 概要                                                                                         |
 | :--------------------------------------------------------------------- | :---------------------------- | :------------------------------------------------------------------------------------------- |
 | [`installing-agent-extensions`](./plugins/installing-agent-extensions) | `installing-agent-extensions` | 公開されている skill・MCP・plugin を、各エージェントの公式コマンドでまとめてインストールする |
+| [`delegating-to-agents`](./plugins/delegating-to-agents) | `delegating-to-agents` | Codex・Claude Code・Antigravity CLI への作業委譲、進捗確認、追加指示、キャンセル、再開を共通操作で扱う |
 
 ---
 

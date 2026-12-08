@@ -1,0 +1,92 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createSandbox } from './helpers.mjs';
+
+const sb = createSandbox();
+after(() => sb.cleanup());
+
+function git(cwd, ...args) {
+  const res = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+}
+
+function makeRepo() {
+  const repo = join(sb.root, 'repo');
+  mkdirSync(join(repo, 'a'), { recursive: true });
+  mkdirSync(join(repo, 'b'), { recursive: true });
+  git(repo, 'init', '-q');
+  writeFileSync(join(repo, 'a', 'f.txt'), 'x');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+  const worktree = join(sb.root, 'wt');
+  git(repo, 'worktree', 'add', '-q', worktree);
+  return { repo, worktree };
+}
+
+const startIn = (cwd, prompt, mode) =>
+  sb.run(['start', '--agent', 'codex', '--cwd', cwd, '--prompt-file', sb.prompt(prompt), '--mode', mode]);
+
+test('T23 one writer per git checkout; read-only and other worktrees run in parallel; lock released at end', async () => {
+  const { repo, worktree } = makeRepo();
+  const writer = startIn(join(repo, 'a'), 'HANG', 'workspace-write');
+  assert.equal(writer.code, 0, writer.stdout);
+
+  const rival = startIn(join(repo, 'b'), 'SUCCESS', 'workspace-write');
+  assert.equal(rival.code, 3, rival.stdout);
+  assert.equal(rival.json.error.code, 'locked');
+  assert.equal(rival.json.error.details.ownerJobId, writer.json.jobId);
+
+  const reader = startIn(join(repo, 'b'), 'SUCCESS', 'read-only');
+  assert.equal(reader.code, 0, reader.stdout);
+  const otherTree = startIn(worktree, 'SUCCESS', 'workspace-write');
+  assert.equal(otherTree.code, 0, otherTree.stdout);
+
+  assert.equal(sb.run(['cancel', writer.json.jobId]).code, 0);
+  const again = startIn(join(repo, 'b'), 'SUCCESS', 'workspace-write');
+  assert.equal(again.code, 0, again.stdout);
+  await sb.waitTerminal(again.json.jobId);
+  await sb.waitTerminal(reader.json.jobId);
+  await sb.waitTerminal(otherTree.json.jobId);
+});
+
+test('T24 the same session cannot be resumed twice at once, even read-only', async () => {
+  const parent = sb.start('codex', 'SUCCESS');
+  await sb.waitTerminal(parent.json.jobId);
+  const first = sb.run(['resume', parent.json.jobId, '--prompt-file', sb.prompt('HANG')]);
+  assert.equal(first.code, 0, first.stdout);
+  const second = sb.run(['resume', parent.json.jobId, '--prompt-file', sb.prompt('SUCCESS')]);
+  assert.equal(second.code, 3, second.stdout);
+  assert.equal(second.json.error.details.kind, 'session');
+  assert.equal(second.json.error.details.ownerJobId, first.json.jobId);
+  assert.equal(sb.run(['cancel', first.json.jobId]).code, 0);
+  const third = sb.run(['resume', parent.json.jobId, '--prompt-file', sb.prompt('SUCCESS')]);
+  assert.equal(third.code, 0, third.stdout);
+  await sb.waitTerminal(third.json.jobId);
+});
+
+test('T23 concurrent writer starts on the same checkout: exactly one wins', async () => {
+  const dir = join(sb.root, 'plain');
+  mkdirSync(dir);
+  const { spawn } = await import('node:child_process');
+  const { DELEGATE } = await import('./helpers.mjs');
+  const runs = Array.from({ length: 4 }, () =>
+    new Promise((resolveRun) => {
+      const p = spawn(process.execPath, [
+        DELEGATE, 'start', '--agent', 'codex', '--cwd', dir, '--prompt-file', sb.prompt('HANG'),
+        '--mode', 'workspace-write', '--state-dir', sb.stateDir,
+      ], { env: sb.env });
+      let out = '';
+      p.stdout.on('data', (c) => (out += c));
+      p.on('exit', (code) => resolveRun({ code, json: JSON.parse(out) }));
+    }),
+  );
+  const results = await Promise.all(runs);
+  for (const r of results) if (r.json.jobId) sb.jobs.add({ jobId: r.json.jobId, stateDir: sb.stateDir });
+  const winners = results.filter((r) => r.code === 0);
+  assert.equal(winners.length, 1, JSON.stringify(results));
+  assert.ok(results.filter((r) => r.code !== 0).every((r) => r.code === 3));
+  assert.equal(sb.run(['cancel', winners[0].json.jobId]).code, 0);
+});

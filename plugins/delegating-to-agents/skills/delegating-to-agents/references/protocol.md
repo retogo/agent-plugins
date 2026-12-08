@@ -1,0 +1,92 @@
+# delegating-to-agents プロトコル詳細
+
+## 構成
+
+- `scripts/delegate.mjs`: CLI。引数を検証し、ロックを取り、state を作って worker を起動する。以降の操作は socket 経由で worker に送る。
+- `scripts/worker.mjs`: ジョブごとに1つの detached プロセス。委譲先 CLI を1つだけ、専用のプロセスグループで起動する。state.json と events.jsonl に書き込むのは worker だけ（例外: `lost` を確定する `cancel`）。
+- `scripts/lib/adapters/{codex,claude,agy}.mjs`: CLI ごとのプロトコルの違いを吸収する。インターフェースは `lib/contract.mjs` の JSDoc `Adapter` / `AdapterContext`。
+
+## 保存場所
+
+| 物                            | 場所                                                                                         |
+| ----------------------------- | -------------------------------------------------------------------------------------------- |
+| state / events / stderr / 依頼文 | `<root>/jobs/<jobId>/{state.json,events.jsonl,stderr.log,prompt.txt}`（ディレクトリは 0700） |
+| ロック                         | `<root>/locks/{writer,session}-<sha256>.lock`（O_EXCL で作成）                                  |
+| 制御 socket                    | `${XDG_RUNTIME_DIR:-$TMPDIR}/d2a-<uid>/<jobId 先頭16桁>.sock`（ディレクトリ 0700、socket 0600）  |
+
+`<root>` は `--state-dir`、`$XDG_STATE_HOME/agent-plugins/delegating-to-agents`、`$HOME/.local/state/agent-plugins/delegating-to-agents` の順に決まる。state.json は一時ファイルに書いてから rename で置き換える。socket のパスは sun_path の上限を考えて 100 バイト以下に収め、超える場合は起動を失敗させる。
+
+## 状態遷移
+
+```
+starting ─┬─> running <──> waiting_approval
+          │      │                │
+          │      ├────────────────┴──> cancelling ──> cancelled | failed(timeout)
+          │      └──> completed | failed
+          └──> failed
+(worker が終端状態を書かずに消えた非終端ジョブ) ── status で lost と表示 ── cancel で確認後に lost を記録
+```
+
+- 終端状態: `completed` / `failed` / `cancelled` / `lost`。終端状態への steer / approve / cancel は終了コード 4。
+- 終端状態は、委譲先のプロセスが終了し、さらにそのプロセスグループが空になったことを確認してから書く。
+- `exitReason`: `completed`, `agent_error`（委譲先がエラーを返した）, `interrupted`, `timeout`, `cancelled`, `child_exit`（結果を返す前に終了した）, `spawn_error`（CLI を起動できない）, `unsupported`（要求された機能を委譲先が広告していない）, `worker_error`。
+
+## 停止シーケンス
+
+1. 待っている承認要求をすべて取り消す（codex `cancel`、claude `deny`、agy `outcome: cancelled`）。
+2. プロトコルでの中断: codex `turn/interrupt`、claude の control_request `interrupt`、agy の `session/cancel` 通知。
+3. 2 秒待ってから stdin を閉じ、さらに 2 秒待ってプロセスグループに SIGTERM、2 秒後に SIGKILL。
+4. 通常完了のときも 3 から行い、親が終了した後にグループ内に残ったプロセスにも SIGTERM → SIGKILL を送る。
+
+SIGKILL の後もグループが残った場合は `failed` / `worker_error` とし、ロックは解放せずに残す（手動で確認してから、ロックファイルを扱う）。worker 自身が SIGTERM を受けたときは cancel として扱う。PID だけを根拠に、知らないプロセスを kill することはない。
+
+## ロック
+
+- writer ロック: `workspace-write` のジョブが取る。キーは `git rev-parse --show-toplevel` の realpath（git 管理外なら cwd の realpath）。同じ checkout の別サブディレクトリでも競合し、別の worktree なら競合しない。read-only のジョブは取らない。
+- session ロック: `resume` のジョブが取る。キーは `<agent>:<sessionId>`。
+- ロックを解放するのは、ロックファイルに記録された jobId のジョブだけ。古いロックを自動で回収することはない。
+
+## CLI ごとの対応
+
+### Codex (`codex app-server`、`jsonrpc` フィールド無しの JSON-RPC)
+
+| 操作         | 送るもの                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------- |
+| 起動         | `initialize {clientInfo}` → `initialized` 通知 → `thread/start {cwd, sandbox, approvalPolicy, model?}`         |
+| 再開         | `thread/resume {threadId, cwd, sandbox, approvalPolicy, model?}`                                               |
+| 依頼         | `turn/start {threadId, input:[{type:"text",text}], effort?}`                                                   |
+| steer        | `turn/steer {threadId, expectedTurnId, input}`（ack は `accepted`）                                            |
+| 中断         | `turn/interrupt {threadId, turnId}`                                                                            |
+| 完了         | 現在の turn の `turn/completed` の `turn.status` / `turn.error` を見る                                          |
+| 承認         | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` → `{decision: accept|decline|cancel}` |
+| その他の要求 | JSON-RPC エラー -32601                                                                                         |
+
+- read-only: `sandbox: "read-only"`, `approvalPolicy: "never"`。workspace-write: `sandbox: "workspace-write"`, `approvalPolicy: "on-request"`。
+- `sessionId` は thread id、`activeTurnId` は turn id。`finalText` は `item/completed` の `agentMessage` の `text` を順に `\n\n` でつないだもの（reasoning は含めない）。
+
+### Claude Code (`claude -p --input-format stream-json --output-format stream-json --verbose`)
+
+- read-only の追加引数: `--restricted --strict-mcp-config --mcp-config {"mcpServers":{}} --tools Read,Glob,Grep --allowedTools Read,Glob,Grep --permission-mode dontAsk`。
+- workspace-write の追加引数: `--permission-mode default --permission-prompt-tool stdio`（権限の確認が control_request `can_use_tool` として届く）。
+- 任意: `--model`, `--effort`, `--resume <sessionId>`。
+- 入力: `{"type":"user","message":{"role":"user","content":text},"parent_tool_use_id":null,"session_id":<既知の id または "">}`。
+- `system/init` の `session_id` を sessionId として保存する。`assistant` の text や tool_use は events にだけ残す。
+- `result` を受け取ったら stdin を閉じ、CLI の終了を待つ。終了コードが非ゼロなら `failed` / `child_exit` とする。正常終了なら最後の `result` の `is_error` / `subtype` で completed か failed を決め、`result` の文字列を `finalText` にする。
+- steer は追加の user メッセージ（ack は `queued`）。最初の `result` の後は拒否する。
+- 承認の応答: `{"type":"control_response","response":{"subtype":"success","request_id":…,"response":{"behavior":"allow","updatedInput":<元の input>}}}`、拒否は `{"behavior":"deny","message":…}`。`control_cancel_request` を受けたら、その承認待ちを取り下げる。
+- `can_use_tool` 以外の control_request には `subtype: "error"` で応答する。`AskUserQuestion` は中継せず deny する。
+
+### Antigravity CLI (`agy acp --sandbox`、Agent Client Protocol)
+
+- workspace-write だけに対応する。`session/set_mode plan` や `--settings` の deny を設定しても書き込みが通ることを確認したため、read-only は `unsupported` として起動前に拒否する。
+- `initialize {protocolVersion:1, clientCapabilities:{}}` → `session/new {cwd, mcpServers:[]}`。再開は `agentCapabilities.loadSession` があるときだけ `session/load {sessionId, cwd, mcpServers:[]}` を使い、無ければ `unsupported` で失敗させる。load 中に再生される `session/update` は結果に含めない。
+- `--model` / `--effort` は、`configOptions` の category `model` / `thought_level` に一覧として出ている値のときだけ、`session/set_config_option` で設定する。
+- 依頼と steer はどちらも `session/prompt`。steer の送信で前の prompt が先に `end_turn` を返すため、最後に送った prompt（最新の epoch）が終わるまでジョブを完了にしない。受理されなかった steer の prompt は、ジョブを失敗にしない。
+- `session/request_permission` は中継し、`allow_once` / `reject_once` の optionId を返す。fs・terminal などその他の要求には JSON-RPC エラー -32601 を返す。
+- `finalText` は `agent_message_chunk` の text をつないだもの（`agent_thought_chunk` は含めない）。
+
+## 検証範囲
+
+Linux で Codex CLI 0.174.0、Claude Code 2.1.339、agy 1.5.25 の起動・結果取得・実行中の steer・セッション再開・キャンセルを確認している。agy の承認中継も実機で確認した。macOS は未検証。
+
+モデルと effort の明示指定、各 CLI の承認イベントの全種類、異常終了時の挙動は fake CLI の結合テストで検証する。agy の configOptions に category `model` / `thought_level` があることは実機で確認している。

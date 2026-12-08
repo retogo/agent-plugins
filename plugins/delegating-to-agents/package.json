@@ -1,0 +1,22 @@
+{
+  "name": "delegating-to-agents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=4 \"tests/*.test.mjs\"",
+    "check": "node tests/check.mjs",
+    "verify": "npm run check && npm run typecheck && npm run lint && npm test",
+    "typecheck": "tsc --project tsconfig.json",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "@types/node": "26.6.11",
+    "eslint": "10.16.0",
+    "@eslint/js": "10.0.1"
+  }
+}

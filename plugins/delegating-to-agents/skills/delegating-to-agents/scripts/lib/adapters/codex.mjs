@@ -1,0 +1,117 @@
+// Codex CLI via `codex app-server` (JSON-RPC over stdio, no jsonrpc header).
+import { CLIENT_NAME, CLIENT_VERSION, DelegateError } from '../contract.mjs';
+import { JsonRpcPeer, METHOD_NOT_FOUND, RpcError } from '../rpc.mjs';
+import { onJsonLines } from '../proc.mjs';
+
+const APPROVAL_METHODS = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval']);
+const DECISION_TO_CODEX = { allow: 'accept', deny: 'decline', cancel: 'cancel' };
+const POLICY_BY_MODE = {
+  'read-only': { sandbox: 'read-only', approvalPolicy: 'never' },
+  'workspace-write': { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
+};
+
+const textInput = (text) => [{ type: 'text', text }];
+
+/**
+ * @param {import('../contract.mjs').AdapterContext} ctx
+ * @returns {import('../contract.mjs').Adapter}
+ */
+export function createAdapter(ctx) {
+  const { job } = ctx;
+  const child = ctx.spawn('codex', ['app-server']);
+  const messages = [];
+  let threadId = null;
+  let turnId = null;
+
+  const rpc = new JsonRpcPeer(child.stdin, {
+    header: false,
+    onNotification: ({ method, params }) => {
+      switch (method) {
+        case 'item/agentMessage/delta':
+          ctx.event('assistant_delta', { itemId: params.itemId, delta: params.delta });
+          break;
+        case 'item/completed':
+          if (params.item?.type === 'agentMessage') messages.push(params.item.text);
+          ctx.event('item_completed', { item: params.item });
+          break;
+        case 'turn/completed':
+          ctx.event('turn_completed', params);
+          if (params.turn?.id === turnId) finishTurn(params.turn);
+          break;
+        default:
+          ctx.event('notification', { method, params });
+      }
+    },
+    onRequest: ({ id, method, params }) => {
+      if (APPROVAL_METHODS.has(method)) {
+        ctx.requestApproval({
+          requestId: String(id),
+          kind: method,
+          request: params,
+          respond: (decision) => rpc.respond(id, { decision: DECISION_TO_CODEX[decision] }),
+        });
+        return;
+      }
+      ctx.event('unsupported_request', { method, params });
+      rpc.respondError(id, METHOD_NOT_FOUND, `${CLIENT_NAME} does not support ${method}`);
+    },
+  });
+  onJsonLines(child.stdout, (msg) => rpc.handle(msg), (line) => ctx.event('protocol_error', { line }));
+  child.on('exit', () => rpc.failAll('codex app-server exited'));
+
+  function finishTurn(turn) {
+    const finalText = messages.length ? messages.join('\n\n') : null;
+    if (turn.status === 'completed') {
+      ctx.finish({ status: 'completed', exitReason: 'completed', finalText, error: null });
+    } else if (turn.status === 'interrupted') {
+      ctx.finish({ status: 'failed', exitReason: 'interrupted', finalText, error: { code: 'interrupted', message: 'turn interrupted' } });
+    } else {
+      ctx.finish({
+        status: 'failed',
+        exitReason: 'agent_error',
+        finalText,
+        error: { code: 'agent_error', message: turn.error?.message ?? `turn ${turn.status}`, details: turn.error ?? undefined },
+      });
+    }
+  }
+
+  return {
+    async start(prompt) {
+      await rpc.request('initialize', { clientInfo: { name: CLIENT_NAME, title: CLIENT_NAME, version: CLIENT_VERSION } });
+      rpc.notify('initialized');
+      const threadParams = { cwd: job.cwd, ...POLICY_BY_MODE[job.mode], ...(job.model ? { model: job.model } : {}) };
+      const thread = job.resumeSessionId
+        ? await rpc.request('thread/resume', { threadId: job.resumeSessionId, ...threadParams })
+        : await rpc.request('thread/start', threadParams);
+      threadId = thread.thread.id;
+      ctx.setSession(threadId);
+      const started = await rpc.request('turn/start', {
+        threadId,
+        input: textInput(prompt),
+        ...(job.effort ? { effort: job.effort } : {}),
+      });
+      turnId = started.turn.id;
+      ctx.setTurn(turnId);
+    },
+
+    async steer(text) {
+      if (!turnId) throw new DelegateError('invalid_state', 'codex turn has not started yet');
+      try {
+        const res = await rpc.request('turn/steer', { threadId, expectedTurnId: turnId, input: textInput(text) });
+        return { ack: 'accepted', turnId: res?.turnId ?? turnId };
+      } catch (err) {
+        if (err instanceof RpcError) throw new DelegateError('invalid_state', `codex rejected steer: ${err.message}`);
+        throw err;
+      }
+    },
+
+    interrupt() {
+      if (!turnId) return;
+      rpc.request('turn/interrupt', { threadId, turnId }).catch((err) => ctx.event('interrupt_failed', { message: err.message }));
+    },
+
+    closeInput() {
+      child.stdin.end();
+    },
+  };
+}

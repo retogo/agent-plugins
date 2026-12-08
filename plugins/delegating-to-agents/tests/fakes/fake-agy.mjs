@@ -1,0 +1,119 @@
+// Fake `agy acp` (Agent Client Protocol, JSON-RPC 2.0). Behaviour is chosen by prompt keywords and FAKE_AGY_* env.
+import { log, send, onLines, delay } from './common.mjs';
+
+const AGENT = 'agy';
+log(AGENT, { argv: process.argv.slice(2) });
+if (process.argv[2] !== 'acp') process.exit(64);
+
+const STEER_LATENCY_MS = 300;
+let sessionId = null;
+let nextServerId = 500;
+const serverWaiters = new Map();
+const activePrompts = []; // ids of pending session/prompt requests
+let waitingSteer = null;
+let awaitingPermission = false;
+
+const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
+const replyError = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
+const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+const chunk = (text) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+const serverRequest = (method, params) =>
+  new Promise((resolveReq) => {
+    const id = nextServerId++;
+    serverWaiters.set(id, resolveReq);
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+const endPrompt = (id, stopReason = 'end_turn') => {
+  activePrompts.splice(activePrompts.indexOf(id), 1);
+  reply(id, { stopReason });
+};
+
+const sessionResult = () => ({
+  sessionId,
+  modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] },
+  configOptions: [
+    { id: 'model', name: 'Model', category: 'model', currentValue: 'm1', options: [{ value: 'm1', name: 'M1' }, { value: 'm2', name: 'M2' }] },
+    { id: 'thinking', name: 'Thinking', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
+  ],
+});
+
+async function runPrompt(id, text) {
+  if (waitingSteer) {
+    // Steering prompt: the earlier prompt ends first, the steering prompt finishes later.
+    const earlier = waitingSteer;
+    waitingSteer = null;
+    endPrompt(earlier);
+    await delay(STEER_LATENCY_MS);
+    chunk(`steered: ${text.trim()}`);
+    endPrompt(id);
+    return;
+  }
+  if (text.includes('SUCCESS')) {
+    update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'secret thinking' } });
+    chunk('done: ');
+    chunk(text.trim());
+    endPrompt(id);
+  } else if (text.includes('WAIT_STEER')) {
+    waitingSteer = id;
+  } else if (text.includes('APPROVAL')) {
+    awaitingPermission = true;
+    const res = await serverRequest('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'tc1', title: 'write file', kind: 'edit' },
+      options: [
+        { optionId: 'opt-allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'opt-always', name: 'Always', kind: 'allow_always' },
+        { optionId: 'opt-reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+    awaitingPermission = false;
+    const fsRes = await serverRequest('fs/write_text_file', { sessionId, path: '/tmp/x', content: 'x' });
+    chunk(`outcome: ${JSON.stringify(res.result.outcome)} fs: ${fsRes.error?.code}`);
+    endPrompt(id);
+  }
+  // HANG: wait for session/cancel.
+}
+
+onLines(AGENT, (msg) => {
+  if (msg.id !== undefined && msg.method === undefined) {
+    serverWaiters.get(msg.id)?.(msg);
+    return;
+  }
+  const { id, method, params } = msg;
+  switch (method) {
+    case 'initialize':
+      reply(id, {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: process.env.FAKE_AGY_NO_LOAD !== '1', promptCapabilities: {} },
+        authMethods: [],
+      });
+      break;
+    case 'session/new':
+      sessionId = 'agy-sess-1';
+      reply(id, sessionResult());
+      break;
+    case 'session/load':
+      sessionId = params.sessionId;
+      chunk('replayed history');
+      reply(id, sessionResult());
+      break;
+    case 'session/set_config_option':
+    case 'session/set_mode':
+      reply(id, {});
+      break;
+    case 'session/prompt':
+      if (awaitingPermission) {
+        replyError(id, -32000, 'busy awaiting permission');
+        break;
+      }
+      activePrompts.push(id);
+      runPrompt(id, params.prompt.map((p) => p.text).join('\n'));
+      break;
+    case 'session/cancel':
+      for (const pid of [...activePrompts]) endPrompt(pid, 'cancelled');
+      waitingSteer = null;
+      break;
+    default:
+      if (id !== undefined) replyError(id, -32601, `unknown ${method}`);
+  }
+});

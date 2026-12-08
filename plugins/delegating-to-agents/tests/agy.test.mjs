@@ -1,0 +1,124 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createSandbox } from './helpers.mjs';
+
+const sb = createSandbox();
+after(() => sb.cleanup());
+
+const WRITE = ['--mode', 'workspace-write'];
+const agyInputs = () => sb.fakeLog().filter((e) => e.agent === 'agy' && e.recv).map((e) => e.recv);
+
+test('T18 agy workspace-write success: ACP session without plan mode, thoughts excluded', async () => {
+  const started = sb.start('agy', 'SUCCESS hello', WRITE);
+  assert.equal(started.code, 0, started.stdout);
+  const done = await sb.waitTerminal(started.json.jobId);
+  assert.equal(done.status, 'completed', JSON.stringify(done.error));
+  assert.equal(done.finalText, 'done: SUCCESS hello');
+  assert.equal(done.sessionId, 'agy-sess-1');
+  assert.equal(done.readOnlyEnforcement, null);
+
+  assert.deepEqual(sb.fakeLog().filter(e => e.agent === 'agy' && e.argv).at(-1).argv, ['acp', '--sandbox']);
+  const sent = agyInputs();
+  assert.ok(sent.every((m) => m.method === undefined || m.jsonrpc === '2.0'));
+  assert.deepEqual(sent[0].params, { protocolVersion: 1, clientCapabilities: {} });
+  const newSession = sent.find((m) => m.method === 'session/new');
+  assert.deepEqual(newSession.params, { cwd: sb.root, mcpServers: [] });
+  const prompt = sent.find((m) => m.method === 'session/prompt');
+  assert.deepEqual(prompt.params, { sessionId: 'agy-sess-1', prompt: [{ type: 'text', text: 'SUCCESS hello' }] });
+  for (const forbidden of ['session/set_mode', 'session/set_config_option']) {
+    assert.ok(!sent.some((m) => m.method === forbidden), forbidden);
+  }
+});
+
+test('T20 agy steer waits for the latest prompt even though the earlier prompt ends first', async () => {
+  const { json } = sb.start('agy', 'WAIT_STEER', WRITE);
+  await sb.waitStatus(json.jobId, 'running');
+  const steer = sb.run(['steer', json.jobId, '--message-file', sb.prompt('new direction')]);
+  assert.equal(steer.code, 0, steer.stdout);
+  assert.deepEqual(steer.json.steer, { ack: 'queued' });
+
+  await sb.waitEvent(json.jobId, (e) => e.type === 'prompt_completed' && e.payload.epoch === 1);
+  const between = sb.state(json.jobId);
+  assert.equal(between.status, 'running', 'earlier end_turn must not finish the job');
+
+  const done = await sb.waitTerminal(json.jobId);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.finalText, 'steered: new direction');
+  const prompts = agyInputs().filter((m) => m.method === 'session/prompt').slice(-2);
+  assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'new direction' }]);
+});
+
+test('T21 agy permission request is relayed, steer is refused meanwhile, allow selects allow_once', async () => {
+  const { json } = sb.start('agy', 'APPROVAL', WRITE);
+  const waiting = await sb.waitStatus(json.jobId, 'waiting_approval');
+  const [pending] = waiting.pendingApprovals;
+  assert.equal(pending.kind, 'session/request_permission');
+  assert.equal(pending.request.toolCall.title, 'write file');
+  assert.equal(pending.request.options.length, 3);
+
+  const steer = sb.run(['steer', json.jobId, '--message-file', sb.prompt('go')]);
+  assert.equal(steer.code, 4, steer.stdout);
+
+  const ok = sb.run(['approve', json.jobId, '--request-id', pending.requestId, '--decision', 'allow']);
+  assert.equal(ok.code, 0, ok.stdout);
+  const done = await sb.waitTerminal(json.jobId);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.finalText, 'outcome: {"outcome":"selected","optionId":"opt-allow"} fs: -32601');
+  assert.ok(sb.events(json.jobId).some((e) => e.type === 'unsupported_request' && e.payload.method === 'fs/write_text_file'));
+});
+
+test('T22a agy cancel sends session/cancel and the prompt ends cancelled', async () => {
+  const { json } = sb.start('agy', 'HANG', WRITE);
+  await sb.waitStatus(json.jobId, 'running');
+  const cancel = sb.run(['cancel', json.jobId]);
+  assert.equal(cancel.json.job.status, 'cancelled', cancel.stdout);
+  const cancelMsg = agyInputs().find((m) => m.method === 'session/cancel');
+  assert.deepEqual(cancelMsg.params, { sessionId: 'agy-sess-1' });
+  assert.equal(cancelMsg.id, undefined);
+  assert.ok(sb.events(json.jobId).some((e) => e.type === 'prompt_completed' && e.payload.stopReason === 'cancelled'));
+  assert.equal(sb.events(json.jobId).some((e) => e.type === 'signal'), false, 'protocol cancel should suffice');
+});
+
+test('T22b agy resume loads the explicit session, ignores replay, and sets model/effort only when given', async () => {
+  const first = sb.start('agy', 'SUCCESS one', WRITE);
+  await sb.waitTerminal(first.json.jobId);
+
+  const readOnly = sb.run(['resume', first.json.jobId, '--prompt-file', sb.prompt('SUCCESS two')]);
+  assert.equal(readOnly.code, 2, readOnly.stdout);
+  assert.equal(readOnly.json.error.code, 'unsupported');
+
+  const resumed = sb.run([
+    'resume', first.json.jobId, '--prompt-file', sb.prompt('SUCCESS two'), ...WRITE, '--model', 'm2', '--effort', 'high',
+  ]);
+  assert.equal(resumed.code, 0, resumed.stdout);
+  const done = await sb.waitTerminal(resumed.json.jobId);
+  assert.equal(done.status, 'completed', JSON.stringify(done.error));
+  assert.equal(done.finalText, 'done: SUCCESS two', 'replayed history must not leak into the result');
+  assert.equal(done.sessionId, 'agy-sess-1');
+
+  const sent = agyInputs();
+  const load = sent.find((m) => m.method === 'session/load');
+  assert.deepEqual(load.params, { sessionId: 'agy-sess-1', cwd: sb.root, mcpServers: [] });
+  const configs = sent.filter((m) => m.method === 'session/set_config_option').map((m) => m.params);
+  assert.deepEqual(configs, [
+    { sessionId: 'agy-sess-1', configId: 'model', value: 'm2' },
+    { sessionId: 'agy-sess-1', configId: 'thinking', value: 'high' },
+  ]);
+
+  const badModel = sb.start('agy', 'SUCCESS', [...WRITE, '--model', 'nope']);
+  const bad = await sb.waitTerminal(badModel.json.jobId);
+  assert.equal(bad.status, 'failed');
+  assert.equal(bad.exitReason, 'unsupported');
+  assert.match(bad.error.message, /m1, m2/);
+});
+
+test('T22c agy resume without loadSession capability fails as unsupported', async () => {
+  const first = sb.start('agy', 'SUCCESS one', WRITE);
+  await sb.waitTerminal(first.json.jobId);
+  const resumed = sb.run(['resume', first.json.jobId, '--prompt-file', sb.prompt('SUCCESS two'), ...WRITE], {
+    env: { FAKE_AGY_NO_LOAD: '1' },
+  });
+  const done = await sb.waitTerminal(resumed.json.jobId);
+  assert.equal(done.status, 'failed');
+  assert.equal(done.exitReason, 'unsupported');
+});
