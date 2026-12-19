@@ -1,6 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSandbox } from './helpers.mjs';
+import type { Json } from '../skills/delegating-to-agents/scripts/lib/contract.mts';
+import { createSandbox } from './helpers.mts';
 
 const sb = createSandbox();
 after(() => sb.cleanup());
@@ -77,7 +78,7 @@ test('T20c agy steering prompt that agy accepted and then failed fails the job i
   const done = await sb.waitTerminal(json.jobId);
   assert.equal(done.status, 'failed');
   assert.equal(done.exitReason, 'agent_error');
-  assert.match(done.error.message, /quota/);
+  assert.match(done.error!.message, /quota/);
 });
 
 test('T20d agy crashing mid-prompt ends as child_exit with its exit code, not as a protocol error', async () => {
@@ -85,7 +86,7 @@ test('T20d agy crashing mid-prompt ends as child_exit with its exit code, not as
   const done = await sb.waitTerminal(json.jobId);
   assert.equal(done.status, 'failed');
   assert.equal(done.exitReason, 'child_exit');
-  assert.match(done.error.message, /code 3/);
+  assert.match(done.error!.message, /code 3/);
 });
 
 test('T21 agy permission request is relayed, steer is refused meanwhile, allow selects allow_once', async () => {
@@ -93,8 +94,8 @@ test('T21 agy permission request is relayed, steer is refused meanwhile, allow s
   const waiting = await sb.waitStatus(json.jobId, 'waiting_approval');
   const [pending] = waiting.pendingApprovals;
   assert.equal(pending.kind, 'session/request_permission');
-  assert.equal(pending.request.toolCall.title, 'write file');
-  assert.equal(pending.request.options.length, 3);
+  assert.equal((pending.request as Json).toolCall.title, 'write file');
+  assert.equal((pending.request as Json).options.length, 3);
 
   const steer = sb.run(['steer', json.jobId, '--message-file', sb.prompt('go')]);
   assert.equal(steer.code, 4, steer.stdout);
@@ -163,7 +164,18 @@ test('T22b agy resume loads the explicit session, ignores replay, and sets model
   const bad = await sb.waitTerminal(badModel.json.jobId);
   assert.equal(bad.status, 'failed');
   assert.equal(bad.exitReason, 'unsupported');
-  assert.match(bad.error.message, /m1, m2/);
+  assert.match(bad.error!.message, /m1, m2/);
+});
+
+test('T35 agy start --session loads the given session and leaves its replayed history out of the result', async () => {
+  const { json, code, stdout } = sb.start('agy', 'SUCCESS adopted', [...WRITE, '--session', 'agy-user']);
+  assert.equal(code, 0, stdout);
+  const done = await sb.waitTerminal(json.jobId);
+  assert.equal(done.status, 'completed', JSON.stringify(done.error));
+  assert.equal(done.sessionId, 'agy-user');
+  assert.equal(done.finalText, 'done: SUCCESS adopted');
+  const load = agyInputs().filter((m) => m.method === 'session/load').at(-1);
+  assert.deepEqual(load.params, { sessionId: 'agy-user', cwd: sb.root, mcpServers: [] });
 });
 
 test('T22d agy effort is checked against the grouped options agy returns after the model change', async () => {
@@ -183,7 +195,7 @@ test('T22e agy answering with another ACP protocol version is refused as unsuppo
   const done = await sb.waitTerminal(started.json.jobId);
   assert.equal(done.status, 'failed');
   assert.equal(done.exitReason, 'unsupported');
-  assert.match(done.error.message, /protocol version 2/);
+  assert.match(done.error!.message, /protocol version 2/);
 });
 
 test('T22c agy resume without loadSession capability fails as unsupported', async () => {

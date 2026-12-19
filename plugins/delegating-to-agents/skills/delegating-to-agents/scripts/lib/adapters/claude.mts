@@ -1,6 +1,6 @@
 // Claude Code via `claude -p` with stream-json input/output and the stdio control protocol for permissions.
-import { DelegateError } from '../contract.mjs';
-import { onJsonLines, writeJson } from '../proc.mjs';
+import { DelegateError, type Adapter, type AdapterContext, type JobState, type Json, type Outcome } from '../contract.mts';
+import { onJsonLines, writeJson } from '../proc.mts';
 
 const STREAM_ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
 const READ_ONLY_TOOLS = 'Read,Glob,Grep';
@@ -23,7 +23,7 @@ const INTERACTIVE_TOOLS = new Set(['AskUserQuestion']);
 const DENY_MESSAGE = 'Denied by the delegating agent';
 const CANCEL_MESSAGE = 'The delegated job was cancelled';
 
-function buildArgs(job) {
+function buildArgs(job: Readonly<JobState>): string[] {
   return [
     ...STREAM_ARGS,
     ...(job.mode === 'read-only' ? READ_ONLY_ARGS : WORKSPACE_WRITE_ARGS),
@@ -33,28 +33,24 @@ function buildArgs(job) {
   ];
 }
 
-/**
- * @param {import('../contract.mjs').AdapterContext} ctx
- * @returns {import('../contract.mjs').Adapter}
- */
-export function createAdapter(ctx) {
+export function createAdapter(ctx: AdapterContext): Adapter {
   const { job } = ctx;
   const child = ctx.spawn('claude', buildArgs(job));
   let sessionId = job.resumeSessionId ?? '';
   let inputClosed = false;
-  let lastResult = null;
+  let lastResult: Json = null;
   let interruptSeq = 0;
 
-  const sendUser = (text) =>
+  const sendUser = (text: string) =>
     writeJson(child.stdin, {
       type: 'user',
       message: { role: 'user', content: text },
       parent_tool_use_id: null,
       session_id: sessionId,
     });
-  const controlSuccess = (requestId, response) =>
+  const controlSuccess = (requestId: string, response: object) =>
     writeJson(child.stdin, { type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
-  const controlError = (requestId, error) =>
+  const controlError = (requestId: string, error: string) =>
     writeJson(child.stdin, { type: 'control_response', response: { subtype: 'error', request_id: requestId, error } });
 
   function closeInput() {
@@ -63,7 +59,7 @@ export function createAdapter(ctx) {
     child.stdin.end();
   }
 
-  function onControlRequest(msg) {
+  function onControlRequest(msg: Json): void {
     const { request_id: requestId, request } = msg;
     if (request?.subtype !== 'can_use_tool') {
       ctx.event('unsupported_request', { subtype: request?.subtype, request });
@@ -146,7 +142,7 @@ export function createAdapter(ctx) {
 
     closeInput,
 
-    exitOutcome({ code, signal }) {
+    exitOutcome({ code, signal }): Outcome | null {
       if (code !== 0 || signal) return null;
       if (!lastResult) return null;
       const finalText = typeof lastResult.result === 'string' ? lastResult.result : null;

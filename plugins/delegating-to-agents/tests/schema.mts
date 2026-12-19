@@ -1,14 +1,16 @@
 // Strict validator for the JSON Schema subset used by references/*.schema.json
 // (type, enum, const, required, properties, additionalProperties:false, items, minimum, minLength, $ref to #/$defs).
 
-export function validate(schema, value, root = schema, path = '$') {
-  const errors = [];
-  const check = (s, v, p) => {
+import type { Json } from '../skills/delegating-to-agents/scripts/lib/contract.mts';
+
+export function validate(schema: Json, value: unknown, root: Json = schema, path = '$'): string[] {
+  const errors: string[] = [];
+  const check = (s: Json, v: Json, p: string): void => {
     if (s.$ref) {
       const name = s.$ref.replace('#/$defs/', '');
       return check(root.$defs[name], v, p);
     }
-    const types = [].concat(s.type ?? []);
+    const types: string[] = [s.type ?? []].flat();
     if (types.length && !types.some((t) => matchesType(t, v))) {
       errors.push(`${p}: expected ${types.join('|')}, got ${JSON.stringify(v)}`);
       return;
@@ -30,7 +32,7 @@ export function validate(schema, value, root = schema, path = '$') {
   return errors;
 }
 
-function matchesType(type, v) {
+function matchesType(type: string, v: unknown): boolean {
   switch (type) {
     case 'null':
       return v === null;

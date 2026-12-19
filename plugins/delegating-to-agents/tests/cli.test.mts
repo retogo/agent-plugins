@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSandbox } from './helpers.mjs';
+import { createSandbox } from './helpers.mts';
 
 const sb = createSandbox();
 after(() => sb.cleanup());
@@ -32,6 +32,15 @@ test('T01 start rejects unknown agent, relative cwd, missing prompt file, bad mo
     assert.equal(r.code, EXIT_USAGE, `expected usage error for ${args.join(' ')}: ${r.stdout}`);
     assert.equal(r.json.ok, false);
   }
+});
+
+test('T33 start rejects a --session that is not a plain session id before any worker starts', () => {
+  for (const session of ['', ' ', '-c', '--dangerously-skip-permissions', '../etc', 'two words']) {
+    const r = sb.start('claude', 'SUCCESS', [`--session=${session}`]);
+    assert.equal(r.code, EXIT_USAGE, `expected usage error for ${JSON.stringify(session)}: ${r.stdout}`);
+    assert.match(r.json.error.message, /--session/);
+  }
+  assert.deepEqual(sb.fakeLog(), []);
 });
 
 test('T01 status of unknown job id is a usage error', () => {

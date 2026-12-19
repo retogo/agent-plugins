@@ -1,11 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { SKILL_DIR } from './helpers.mjs';
+import { signalGroup } from '../skills/delegating-to-agents/scripts/lib/proc.mts';
 
-const { signalGroup } = await import(join(SKILL_DIR, 'scripts', 'lib', 'proc.mjs'));
-
-function withKillFailing(code, fn) {
+function withKillFailing<T>(code: string, fn: () => T): T {
   const original = process.kill;
   process.kill = () => {
     throw Object.assign(new Error(code), { code });

@@ -1,29 +1,34 @@
 // Codex CLI via `codex app-server` (JSON-RPC over stdio, no jsonrpc header).
-import { CLIENT_NAME, CLIENT_VERSION, DelegateError } from '../contract.mjs';
-import { JsonRpcPeer, METHOD_NOT_FOUND, RpcError } from '../rpc.mjs';
-import { onJsonLines } from '../proc.mjs';
+import {
+  CLIENT_NAME,
+  CLIENT_VERSION,
+  DelegateError,
+  type Adapter,
+  type AdapterContext,
+  type ApprovalAnswer,
+  type Json,
+  type Mode,
+} from '../contract.mts';
+import { JsonRpcPeer, METHOD_NOT_FOUND, RpcError } from '../rpc.mts';
+import { onJsonLines } from '../proc.mts';
 
 const APPROVAL_METHODS = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval']);
-const DECISION_TO_CODEX = { allow: 'accept', deny: 'decline', cancel: 'cancel' };
-const POLICY_BY_MODE = {
+const DECISION_TO_CODEX: Record<ApprovalAnswer, string> = { allow: 'accept', deny: 'decline', cancel: 'cancel' };
+const POLICY_BY_MODE: Record<Mode, { sandbox: string; approvalPolicy: string }> = {
   'read-only': { sandbox: 'read-only', approvalPolicy: 'never' },
   'workspace-write': { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
 };
 
-const textInput = (text) => [{ type: 'text', text }];
+const textInput = (text: string) => [{ type: 'text', text }];
 
-/**
- * @param {import('../contract.mjs').AdapterContext} ctx
- * @returns {import('../contract.mjs').Adapter}
- */
-export function createAdapter(ctx) {
+export function createAdapter(ctx: AdapterContext): Adapter {
   const { job } = ctx;
   const child = ctx.spawn('codex', ['app-server']);
-  const messages = [];
-  let threadId = null;
-  let turnId = null;
+  const messages: string[] = [];
+  let threadId: string | null = null;
+  let turnId: string | null = null;
   /** turn/completed can arrive in the same chunk as the turn/start response, before turnId is known. */
-  const completedTurns = new Map();
+  const completedTurns = new Map<string, Json>();
 
   const rpc = new JsonRpcPeer(child.stdin, {
     header: false,
@@ -63,7 +68,7 @@ export function createAdapter(ctx) {
   // 'close' fires after stdout is fully read, so no response still in the pipe is failed early.
   child.on('close', () => rpc.failAll('codex app-server exited'));
 
-  function finishTurn(turn) {
+  function finishTurn(turn: Json): void {
     const finalText = messages.length ? messages.join('\n\n') : null;
     if (turn.status === 'completed') {
       ctx.finish({ status: 'completed', exitReason: 'completed', finalText, error: null });
@@ -87,17 +92,19 @@ export function createAdapter(ctx) {
       const thread = job.resumeSessionId
         ? await rpc.request('thread/resume', { threadId: job.resumeSessionId, ...threadParams })
         : await rpc.request('thread/start', threadParams);
-      threadId = thread.thread.id;
-      ctx.setSession(threadId);
+      const sessionId: string = thread.thread.id;
+      threadId = sessionId;
+      ctx.setSession(sessionId);
       if (ctx.stopRequested()) return;
       const started = await rpc.request('turn/start', {
         threadId,
         input: textInput(prompt),
         ...(job.effort ? { effort: job.effort } : {}),
       });
-      turnId = started.turn.id;
-      ctx.setTurn(turnId);
-      if (completedTurns.has(turnId)) finishTurn(completedTurns.get(turnId));
+      const startedId: string = started.turn.id;
+      turnId = startedId;
+      ctx.setTurn(startedId);
+      if (completedTurns.has(startedId)) finishTurn(completedTurns.get(startedId));
     },
 
     async steer(text) {

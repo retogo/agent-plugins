@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // CLI entry: start/status/result/steer/approve/cancel/resume. Always prints one JSON object on stdout.
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import type { Readable } from 'node:stream';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -20,9 +21,16 @@ import {
   STATE_SCHEMA_VERSION,
   TERMINAL_STATUSES,
   WORST_CASE_STOP_MS,
-} from './lib/contract.mjs';
-import { request } from './lib/ipc.mjs';
-import { acquireLock, releaseLocks, writerLockKey } from './lib/locks.mjs';
+  type Agent,
+  type ControlRequest,
+  type JobState,
+  type Json,
+  type LockRef,
+  type Mode,
+} from './lib/contract.mts';
+import { errnoCode, errorMessage } from './lib/errors.mts';
+import { request } from './lib/ipc.mts';
+import { acquireLock, releaseLocks, writerLockKey } from './lib/locks.mts';
 import {
   assertJobId,
   ensurePrivateDir,
@@ -32,18 +40,42 @@ import {
   socketPathFor,
   statePath,
   writeState,
-} from './lib/store.mjs';
+} from './lib/store.mts';
 
-const WORKER = join(dirname(fileURLToPath(import.meta.url)), 'worker.mjs');
+const WORKER = join(dirname(fileURLToPath(import.meta.url)), 'worker.mts');
 const READY_FD = 3;
 const WORKER_READY_TIMEOUT_MS = 10_000;
 /** Slack for the worker to write its terminal state after the slowest possible stop. */
 const CANCEL_WAIT_MARGIN_MS = 2000;
 const CANCEL_WAIT_MS = WORST_CASE_STOP_MS + CANCEL_WAIT_MARGIN_MS;
 const POLL_MS = 100;
+/** The id becomes an argument of the agent CLI, so it must never look like an option. */
+const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-const COMMON_OPTIONS = { 'state-dir': { type: 'string' } };
-const RUN_OPTIONS = {
+type Values = Record<string, string | undefined>;
+
+interface RunOptions {
+  mode: Mode;
+  prompt: string;
+  model: string | null;
+  effort: string | null;
+  timeoutSec: number;
+}
+
+interface JobSpec extends RunOptions {
+  agent: Agent;
+  cwd: string;
+  parentJobId: string | null;
+  resumeSessionId: string | null;
+}
+
+type JobCommandName = 'resume' | 'status' | 'result' | 'steer' | 'approve' | 'cancel';
+type CommandName = 'start' | JobCommandName;
+type Command = { name: 'start'; values: Values } | { name: JobCommandName; values: Values; jobId: string };
+type Options = Record<string, { type: 'string' }>;
+
+const COMMON_OPTIONS: Options = { 'state-dir': { type: 'string' } };
+const RUN_OPTIONS: Options = {
   ...COMMON_OPTIONS,
   'prompt-file': { type: 'string' },
   mode: { type: 'string' },
@@ -51,8 +83,11 @@ const RUN_OPTIONS = {
   effort: { type: 'string' },
   'timeout-sec': { type: 'string' },
 };
-const COMMANDS = {
-  start: { options: { ...RUN_OPTIONS, agent: { type: 'string' }, cwd: { type: 'string' } }, positionals: 0 },
+const COMMANDS: Record<CommandName, { options: Options; positionals: 0 | 1 }> = {
+  start: {
+    options: { ...RUN_OPTIONS, agent: { type: 'string' }, cwd: { type: 'string' }, session: { type: 'string' } },
+    positionals: 0,
+  },
   resume: { options: RUN_OPTIONS, positionals: 1 },
   status: { options: COMMON_OPTIONS, positionals: 1 },
   result: { options: COMMON_OPTIONS, positionals: 1 },
@@ -64,61 +99,66 @@ const COMMANDS = {
   cancel: { options: COMMON_OPTIONS, positionals: 1 },
 };
 
-const USAGE = `usage: delegate.mjs <command> [options]
+const USAGE = `usage: delegate.mts <command> [options]
   start  --agent codex|claude|agy --cwd <abs dir> --prompt-file <file> [--mode read-only|workspace-write]
-         [--model <id>] [--effort <level>] [--timeout-sec <n>]
+         [--session <id>] [--model <id>] [--effort <level>] [--timeout-sec <n>]
   resume <jobId> --prompt-file <file> [--mode ...] [--model ...] [--effort ...] [--timeout-sec <n>]
   status <jobId> | result <jobId> | cancel <jobId>
   steer  <jobId> --message-file <file>
   approve <jobId> --request-id <id> --decision allow|deny
   all commands accept --state-dir <abs dir>`;
 
-function parseCommand(argv) {
+const isCommandName = (name: string | undefined): name is CommandName => name !== undefined && Object.hasOwn(COMMANDS, name);
+
+function parseCommand(argv: string[]): Command {
   const [name, ...rest] = argv;
+  if (!isCommandName(name)) throw new DelegateError('usage', `unknown command: ${name ?? '(none)'}\n${USAGE}`);
   const spec = COMMANDS[name];
-  if (!spec) throw new DelegateError('usage', `unknown command: ${name ?? '(none)'}\n${USAGE}`);
   let parsed;
   try {
     parsed = parseArgs({ args: rest, options: spec.options, allowPositionals: true, strict: true });
   } catch (err) {
-    throw new DelegateError('usage', `${err.message}\n${USAGE}`);
+    throw new DelegateError('usage', `${errorMessage(err)}\n${USAGE}`);
   }
   if (parsed.positionals.length !== spec.positionals) {
     throw new DelegateError('usage', `${name} expects ${spec.positionals} positional argument(s)\n${USAGE}`);
   }
-  return { name, values: parsed.values, jobId: spec.positionals ? assertJobId(parsed.positionals[0]) : undefined };
+  const values = parsed.values as Values;
+  return name === 'start' ? { name, values } : { name, values, jobId: assertJobId(parsed.positionals[0]) };
 }
 
-function required(values, key) {
+function required(values: Values, key: string): string {
   const value = values[key];
   if (value === undefined || value === '') throw new DelegateError('usage', `--${key} is required`);
   return value;
 }
 
-function optionalNonEmpty(values, key) {
-  if (values[key] === undefined) return null;
-  if (!values[key].trim()) throw new DelegateError('usage', `--${key} must not be empty`);
-  return values[key];
-}
-
-function oneOf(value, allowed, flag) {
-  if (!allowed.includes(value)) throw new DelegateError('usage', `--${flag} must be one of ${allowed.join(', ')}`);
+function optionalNonEmpty(values: Values, key: string): string | null {
+  const value = values[key];
+  if (value === undefined) return null;
+  if (!value.trim()) throw new DelegateError('usage', `--${key} must not be empty`);
   return value;
 }
 
-function readTextFile(file, flag) {
+function oneOf<T extends string>(value: string, allowed: readonly T[], flag: string): T {
+  const match = allowed.find((candidate) => candidate === value);
+  if (match === undefined) throw new DelegateError('usage', `--${flag} must be one of ${allowed.join(', ')}`);
+  return match;
+}
+
+function readTextFile(file: string, flag: string): string {
   const path = resolve(file);
   let text;
   try {
     text = readFileSync(path, 'utf8');
   } catch (err) {
-    throw new DelegateError('usage', `--${flag} cannot be read: ${err.message}`);
+    throw new DelegateError('usage', `--${flag} cannot be read: ${errorMessage(err)}`);
   }
   if (!text.trim()) throw new DelegateError('usage', `--${flag} is empty`);
   return text;
 }
 
-function parseTimeout(raw) {
+function parseTimeout(raw: string | undefined): number {
   if (raw === undefined) return DEFAULT_TIMEOUT_SEC;
   const n = Number(raw);
   if (!/^\d+$/.test(raw) || n < 1 || n > MAX_TIMEOUT_SEC) {
@@ -127,7 +167,13 @@ function parseTimeout(raw) {
   return n;
 }
 
-function parseCwd(raw) {
+function parseSessionId(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  if (!SESSION_ID_PATTERN.test(raw)) throw new DelegateError('usage', '--session must be a session id');
+  return raw;
+}
+
+function parseCwd(raw: string): string {
   if (!isAbsolute(raw)) throw new DelegateError('usage', '--cwd must be an absolute path');
   let st;
   try {
@@ -139,13 +185,13 @@ function parseCwd(raw) {
   return raw;
 }
 
-function refuseNestedDelegation(env) {
+function refuseNestedDelegation(env: NodeJS.ProcessEnv): void {
   if (env[DEPTH_ENV]) {
     throw new DelegateError('nested_delegation', 'delegating from inside a delegated job is not allowed');
   }
 }
 
-function assertModeSupported(agent, mode) {
+function assertModeSupported(agent: Agent, mode: Mode): void {
   if (mode === 'read-only' && !READ_ONLY_ENFORCEMENT[agent]) {
     throw new DelegateError(
       'unsupported',
@@ -155,7 +201,7 @@ function assertModeSupported(agent, mode) {
 }
 
 /** Validated run options common to start and resume. */
-function runOptions(values, defaults) {
+function runOptions(values: Values, defaults: { mode: Mode }): RunOptions {
   return {
     mode: oneOf(values.mode ?? defaults.mode, MODES, 'mode'),
     prompt: readTextFile(required(values, 'prompt-file'), 'prompt-file'),
@@ -166,12 +212,12 @@ function runOptions(values, defaults) {
 }
 
 /** Wait for the worker to report its socket is listening, or to die trying. */
-function waitWorkerReady(worker) {
+function waitWorkerReady(worker: ChildProcess, ready: Readable): Promise<'ready' | 'timeout' | 'exited'> {
   return new Promise((resolveReady) => {
     let buffer = '';
     const timer = setTimeout(() => resolveReady('timeout'), WORKER_READY_TIMEOUT_MS);
-    worker.stdio[READY_FD].setEncoding('utf8');
-    worker.stdio[READY_FD].on('data', (chunk) => {
+    ready.setEncoding('utf8');
+    ready.on('data', (chunk) => {
       buffer += chunk;
       if (buffer.includes('ready')) {
         clearTimeout(timer);
@@ -190,10 +236,10 @@ function waitWorkerReady(worker) {
 }
 
 /** Create the job directory and state, spawn the detached worker and wait until it can be controlled. */
-async function launchJob(root, env, spec) {
+async function launchJob(root: string, env: NodeJS.ProcessEnv, spec: JobSpec): Promise<object> {
   ensurePrivateDir(join(root, 'jobs'));
   const jobId = randomUUID();
-  const locks = [];
+  const locks: LockRef[] = [];
   try {
     if (spec.mode === 'workspace-write') locks.push(acquireLock(root, 'writer', writerLockKey(spec.cwd), jobId));
     if (spec.resumeSessionId) {
@@ -207,19 +253,24 @@ async function launchJob(root, env, spec) {
   }
 }
 
-async function spawnJob(root, env, spec, jobId, locks) {
+async function spawnJob(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  spec: JobSpec,
+  jobId: string,
+  locks: LockRef[],
+): Promise<object> {
   const dir = ensurePrivateDir(jobDir(root, jobId));
   const paths = { events: join(dir, 'events.jsonl'), stderr: join(dir, 'stderr.log'), prompt: join(dir, 'prompt.txt') };
   writeFileSync(paths.prompt, spec.prompt, { mode: 0o600 });
   const createdAt = new Date().toISOString();
-  /** @type {import('./lib/contract.mjs').JobState} */
-  const state = {
+  const state: JobState = {
     schemaVersion: STATE_SCHEMA_VERSION,
     jobId,
     parentJobId: spec.parentJobId,
     agent: spec.agent,
     mode: spec.mode,
-    readOnlyEnforcement: spec.mode === 'read-only' ? READ_ONLY_ENFORCEMENT[spec.agent] : null,
+    readOnlyEnforcement: spec.mode === 'read-only' ? (READ_ONLY_ENFORCEMENT[spec.agent] ?? null) : null,
     cwd: spec.cwd,
     model: spec.model,
     effort: spec.effort,
@@ -249,8 +300,9 @@ async function spawnJob(root, env, spec, jobId, locks) {
     stdio: ['ignore', 'ignore', stderrFd, 'pipe'],
   });
   closeSync(stderrFd);
-  const readiness = await waitWorkerReady(worker);
-  worker.stdio[READY_FD].destroy();
+  const ready = worker.stdio[READY_FD] as Readable;
+  const readiness = await waitWorkerReady(worker, ready);
+  ready.destroy();
   worker.unref();
   if (readiness === 'exited') {
     const finishedAt = new Date().toISOString();
@@ -274,17 +326,17 @@ async function spawnJob(root, env, spec, jobId, locks) {
   return { jobId, status: current.status, statePath: statePath(root, jobId), eventsPath: paths.events, stderrPath: paths.stderr };
 }
 
-async function cmdStart(root, values, env) {
+async function cmdStart(root: string, values: Values, env: NodeJS.ProcessEnv): Promise<object> {
   refuseNestedDelegation(env);
   const agent = oneOf(required(values, 'agent'), AGENTS, 'agent');
   const cwd = parseCwd(required(values, 'cwd'));
   const opts = runOptions(values, { mode: 'read-only' });
   assertModeSupported(agent, opts.mode);
-  return launchJob(root, env, { ...opts, agent, cwd, parentJobId: null, resumeSessionId: null });
+  return launchJob(root, env, { ...opts, agent, cwd, parentJobId: null, resumeSessionId: parseSessionId(values.session) });
 }
 
 /** New job continuing a finished job's explicit session. The parent job is only read. */
-async function cmdResume(root, parentJobId, values, env) {
+async function cmdResume(root: string, parentJobId: string, values: Values, env: NodeJS.ProcessEnv): Promise<object> {
   refuseNestedDelegation(env);
   const parent = readState(root, parentJobId);
   if (!RESUMABLE_STATUSES.includes(parent.status)) {
@@ -308,10 +360,10 @@ async function cmdResume(root, parentJobId, values, env) {
  * Current state plus whether a worker answered. A non-terminal job is reported as lost only when its
  * worker pid is gone; an unreachable socket with a live pid stays worker_unreachable.
  */
-async function observe(root, jobId) {
+async function observe(root: string, jobId: string): Promise<{ job: JobState; workerAlive: boolean }> {
   const state = readState(root, jobId);
   if (TERMINAL_STATUSES.includes(state.status)) return { job: state, workerAlive: false };
-  let unreachable;
+  let unreachable: DelegateError | undefined;
   try {
     const reply = await request(state.worker.socketPath, { op: 'status' });
     if (reply.ok) return { job: reply.job, workerAlive: true };
@@ -328,7 +380,7 @@ async function observe(root, jobId) {
   return { job: { ...latest, status: 'lost' }, workerAlive: false };
 }
 
-async function cmdResult(root, jobId) {
+async function cmdResult(root: string, jobId: string): Promise<object> {
   const { job } = await observe(root, jobId);
   if (!TERMINAL_STATUSES.includes(job.status)) {
     throw new DelegateError('invalid_state', `job ${jobId} is still ${job.status}`, { status: job.status });
@@ -354,12 +406,12 @@ async function cmdResult(root, jobId) {
 }
 
 /** Send a control op to a live worker; terminal jobs refuse control with invalid_state. */
-async function control(root, jobId, body) {
+async function control(root: string, jobId: string, body: ControlRequest): Promise<object> {
   const state = readState(root, jobId);
   if (TERMINAL_STATUSES.includes(state.status)) {
     throw new DelegateError('invalid_state', `job ${jobId} is already ${state.status}`, { status: state.status });
   }
-  let reply;
+  let reply: Json;
   try {
     reply = await request(state.worker.socketPath, body);
   } catch (err) {
@@ -374,12 +426,12 @@ async function control(root, jobId, body) {
   return { jobId, ...rest };
 }
 
-function pidExists(pid) {
+function pidExists(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err.code === 'EPERM';
+    return errnoCode(err) === 'EPERM';
   }
 }
 
@@ -387,7 +439,7 @@ function pidExists(pid) {
  * The worker is unreachable. Record `lost` and release its locks only when neither the worker pid
  * nor the agent process group exists any more. Nothing is killed here: a bare pid proves no identity.
  */
-function closeLostJob(root, jobId) {
+function closeLostJob(root: string, jobId: string): { job: JobState } {
   const state = readState(root, jobId);
   // The worker may have written its terminal state just before it went away.
   if (TERMINAL_STATUSES.includes(state.status)) return { job: state };
@@ -405,7 +457,7 @@ function closeLostJob(root, jobId) {
     );
   }
   const finishedAt = new Date().toISOString();
-  const lost = {
+  const lost: JobState = {
     ...state,
     status: 'lost',
     exitReason: 'worker_error',
@@ -420,7 +472,7 @@ function closeLostJob(root, jobId) {
 }
 
 /** Ask the worker to stop and wait until it has confirmed the agent exited and written a terminal state. */
-async function cmdCancel(root, jobId) {
+async function cmdCancel(root: string, jobId: string): Promise<{ job: JobState }> {
   try {
     await control(root, jobId, { op: 'cancel' });
   } catch (err) {
@@ -440,35 +492,41 @@ async function cmdCancel(root, jobId) {
   });
 }
 
-const HANDLERS = {
-  cancel: (root, cmd) => cmdCancel(root, cmd.jobId),
-  start: (root, cmd, env) => cmdStart(root, cmd.values, env),
-  resume: (root, cmd, env) => cmdResume(root, cmd.jobId, cmd.values, env),
-  status: (root, cmd) => observe(root, cmd.jobId),
-  result: (root, cmd) => cmdResult(root, cmd.jobId),
-  steer: (root, cmd) =>
-    control(root, cmd.jobId, {
-      op: 'steer',
-      text: readTextFile(required(cmd.values, 'message-file'), 'message-file'),
-    }),
-  approve: (root, cmd) =>
-    control(root, cmd.jobId, {
-      op: 'approve',
-      requestId: required(cmd.values, 'request-id'),
-      decision: oneOf(required(cmd.values, 'decision'), DECISIONS, 'decision'),
-    }),
-};
+function runCommand(root: string, cmd: Command, env: NodeJS.ProcessEnv): Promise<object> {
+  switch (cmd.name) {
+    case 'start':
+      return cmdStart(root, cmd.values, env);
+    case 'resume':
+      return cmdResume(root, cmd.jobId, cmd.values, env);
+    case 'status':
+      return observe(root, cmd.jobId);
+    case 'result':
+      return cmdResult(root, cmd.jobId);
+    case 'steer':
+      return control(root, cmd.jobId, {
+        op: 'steer',
+        text: readTextFile(required(cmd.values, 'message-file'), 'message-file'),
+      });
+    case 'approve':
+      return control(root, cmd.jobId, {
+        op: 'approve',
+        requestId: required(cmd.values, 'request-id'),
+        decision: oneOf(required(cmd.values, 'decision'), DECISIONS, 'decision'),
+      });
+    case 'cancel':
+      return cmdCancel(root, cmd.jobId);
+  }
+}
 
-async function main() {
+async function main(): Promise<void> {
   try {
     const cmd = parseCommand(process.argv.slice(2));
     const root = resolveStateRoot(cmd.values['state-dir'], process.env);
-    const handler = HANDLERS[cmd.name];
-    const output = await handler(root, cmd, process.env);
+    const output = await runCommand(root, cmd, process.env);
     process.stdout.write(`${JSON.stringify({ ok: true, ...output })}\n`);
     process.exitCode = EXIT.OK;
   } catch (err) {
-    const error = err instanceof DelegateError ? err : new DelegateError('internal', err?.stack ?? String(err));
+    const error = err instanceof DelegateError ? err : new DelegateError('internal', (err as Error | null)?.stack ?? String(err));
     process.stdout.write(`${JSON.stringify({ ok: false, error })}\n`);
     process.exitCode = error.exitCode;
   }

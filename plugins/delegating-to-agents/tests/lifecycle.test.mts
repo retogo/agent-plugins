@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSandbox, isAlive, waitFor } from './helpers.mjs';
+import { createSandbox, isAlive, waitFor } from './helpers.mts';
 
 const sb = createSandbox();
 after(() => sb.cleanup());
@@ -16,7 +16,7 @@ test('T10 agent ignoring stdin EOF and SIGTERM is SIGKILLed with its whole proce
   assert.equal(cancel.code, 0, cancel.stdout);
   assert.equal(cancel.json.job.status, 'cancelled');
   assert.ok(!isAlive(grandchild), 'grandchild must be killed');
-  assert.ok(!isAlive(-sb.state(jobId).worker.childPgid));
+  assert.ok(!isAlive(-sb.state(jobId).worker.childPgid!));
   const signals = sb.events(jobId).filter((e) => e.type === 'signal').map((e) => e.payload.signal);
   assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
   assert.ok(sb.fakeLog().some((e) => e.event === 'sigterm_ignored'));
@@ -27,8 +27,8 @@ test('T11 timeout interrupts the agent and ends as failed/timeout', async () => 
   const done = await sb.waitTerminal(json.jobId, 10_000);
   assert.equal(done.status, 'failed');
   assert.equal(done.exitReason, 'timeout');
-  assert.equal(done.error.code, 'timeout');
-  assert.ok(!isAlive(-done.worker.childPgid));
+  assert.equal(done.error!.code, 'timeout');
+  assert.ok(!isAlive(-done.worker.childPgid!));
   assert.ok(sb.events(json.jobId).some((e) => e.type === 'stop_requested' && e.payload.reason === 'timeout'));
 });
 
@@ -49,8 +49,8 @@ test('T25 dead worker is reported lost; lock is kept until cancel confirms worke
     sb.run(['start', '--agent', 'codex', '--cwd', dir, '--prompt-file', sb.prompt(prompt), '--mode', 'workspace-write']);
   const { json } = startHere('STUBBORN');
   const st = await sb.waitStatus(json.jobId, 'running');
-  process.kill(st.worker.pid, 'SIGKILL');
-  await waitFor(() => !isAlive(st.worker.pid));
+  process.kill(st.worker.pid!, 'SIGKILL');
+  await waitFor(() => !isAlive(st.worker.pid!));
 
   const status = sb.run(['status', json.jobId]);
   assert.equal(status.code, 0);
@@ -64,10 +64,10 @@ test('T25 dead worker is reported lost; lock is kept until cancel confirms worke
   const refused = sb.run(['cancel', json.jobId]);
   assert.equal(refused.code, 5, refused.stdout);
   assert.match(refused.json.error.message, /process group/);
-  assert.ok(isAlive(-st.worker.childPgid), 'unconfirmed processes must not be killed by cancel');
+  assert.ok(isAlive(-st.worker.childPgid!), 'unconfirmed processes must not be killed by cancel');
 
-  process.kill(-st.worker.childPgid, 'SIGKILL');
-  await waitFor(() => !isAlive(-st.worker.childPgid));
+  process.kill(-st.worker.childPgid!, 'SIGKILL');
+  await waitFor(() => !isAlive(-st.worker.childPgid!));
   const confirmed = sb.run(['cancel', json.jobId]);
   assert.equal(confirmed.code, 0, confirmed.stdout);
   assert.equal(confirmed.json.job.status, 'lost');
@@ -88,7 +88,7 @@ test('T29 an unreachable socket with a live worker is reported as unreachable, n
     assert.equal(res.code, 5, res.stdout);
     assert.equal(res.json.error.code, 'worker_unreachable');
   }
-  assert.ok(isAlive(st.worker.pid));
+  assert.ok(isAlive(st.worker.pid!));
   assert.equal(sb.state(json.jobId).status, 'running');
 });
 

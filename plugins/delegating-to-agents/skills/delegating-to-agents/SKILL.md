@@ -9,13 +9,13 @@ description: >-
 
 # delegating-to-agents
 
-ジョブの操作は `scripts/delegate.mjs` だけで行う。各 CLI を自分で起動したり、プロトコルを直接話したりしない。
+ジョブの操作は `scripts/delegate.mts` だけで行う。各 CLI を自分で起動したり、プロトコルを直接話したりしない。
 
 ```bash
-delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mjs" "$@"; }
+delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mts" "$@"; }
 ```
 
-- 対象は POSIX（Linux / macOS）、Node.js 22 以上。実行時の依存パッケージは無い。
+- 対象は POSIX（Linux / macOS）、Node.js 24 以上（TypeScript をそのまま実行する）。実行時の依存パッケージは無い。
 - 委譲先の CLI（`codex` / `claude` / `agy`）は、利用者の環境で導入と認証が済んでいる前提。認証情報をコピーしたり受け渡したりしない。
 - stdout には常に JSON を1つだけ出す。`ok:false` のときは `error.code` と終了コードで分岐する。
 
@@ -45,6 +45,20 @@ delegate start --agent codex --cwd "$PWD" --prompt-file "$req" [--mode workspace
 ```
 
 `start` は worker の制御口が使えるようになってから返る。実行時間の上限は既定 3600 秒（最大 86400 秒）で、超えると `failed` / `timeout` になる。
+
+#### ユーザーが開いていたセッションを引き継ぐ
+
+このスキルのジョブではないセッションの続きを頼むときは、`start` に `--session <セッション ID>` を足す。
+
+```bash
+delegate start --agent claude --cwd <そのセッションの作業ディレクトリ> --session <セッション ID> --prompt-file "$req"
+```
+
+- 引き継げるのは終了済みのセッションだけ。他の画面で開いているかどうかは検出できないので、閉じてあることをユーザーに確認してから実行する。開いたままだと、同じ履歴に両方から書き込むことになる。
+- ID はユーザーに聞く。推測したり、最新のセッションで代用したりしない。
+- `--cwd` にはそのセッションを使っていたディレクトリを渡す。Claude Code は、別のディレクトリのセッションを見つけられないことがある。
+- 依頼と回答は元のセッションの履歴に追記される。
+- 2 回目以降は、できたジョブに `resume` を使う。
 
 ### 3. 状態を見る
 
@@ -112,7 +126,7 @@ delegate cancel <jobId>   # 終端状態になるまで待ち、最終 state を
 - status / result が `worker_unreachable` で終了コード 5 を返したら、socket に届かないが worker の PID は残っている。`lost` とは扱わず、ユーザーに状況を報告する。
 - `lost` のジョブに `cancel` すると、worker の PID と委譲先のプロセスグループが残っていないことを確認できた場合だけ、`lost` を記録してロックを解放する。残っていれば終了コード 5 で止まる。そのプロセスを自分で kill せず、ユーザーに状況を報告する。
 
-### 8. セッションを再開する
+### 8. ジョブのセッションを再開する
 
 ```bash
 next=$(mktemp)   # ここに次の依頼文を書く

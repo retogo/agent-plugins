@@ -1,5 +1,6 @@
 // Fake `codex app-server`: JSON-RPC over stdio without the jsonrpc header. Behaviour is chosen by prompt keywords.
-import { log, send, sendTogether, onLines, becomeStubborn, delay } from './common.mjs';
+import { log, send, sendTogether, onLines, becomeStubborn, delay } from './common.mts';
+import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contract.mts';
 
 const AGENT = 'codex';
 log(AGENT, { argv: process.argv.slice(2) });
@@ -8,33 +9,33 @@ if (process.argv[2] !== 'app-server') {
   process.exit(64);
 }
 
-let threadId = null;
+let threadId: string | null = null;
 let turnSeq = 0;
-let turn = null; // { id }
+let turn: { id: string } | null = null;
 let nextServerId = 1000;
-const serverRequests = new Map();
+const serverRequests = new Map<number, (msg: Json) => void>();
 
-const notify = (method, params) => send({ method, params });
-const agentMessage = (text) => {
+const notify = (method: string, params: object) => send({ method, params });
+const agentMessage = (text: string) => {
   const id = `msg-${Math.random().toString(16).slice(2)}`;
-  notify('item/started', { threadId, turnId: turn.id, item: { type: 'agentMessage', id, text: '' } });
-  notify('item/agentMessage/delta', { threadId, turnId: turn.id, itemId: id, delta: text });
-  notify('item/completed', { threadId, turnId: turn.id, item: { type: 'agentMessage', id, text } });
+  notify('item/started', { threadId, turnId: turn?.id, item: { type: 'agentMessage', id, text: '' } });
+  notify('item/agentMessage/delta', { threadId, turnId: turn?.id, itemId: id, delta: text });
+  notify('item/completed', { threadId, turnId: turn?.id, item: { type: 'agentMessage', id, text } });
 };
-const complete = (status = 'completed', error = null) => {
-  notify('turn/completed', { threadId, turn: { id: turn.id, status, items: [], error } });
+const complete = (status = 'completed', error: object | null = null) => {
+  notify('turn/completed', { threadId, turn: { id: turn?.id, status, items: [], error } });
   turn = null;
 };
-const serverRequest = (method, params) =>
-  new Promise((resolveReq) => {
+const serverRequest = (method: string, params: object) =>
+  new Promise<Json>((resolveReq) => {
     const id = nextServerId++;
     serverRequests.set(id, resolveReq);
     send({ id, method, params });
   });
 
-async function runTurn(text) {
+async function runTurn(text: string): Promise<void> {
   if (text.includes('SUCCESS')) {
-    notify('item/completed', { threadId, turnId: turn.id, item: { type: 'reasoning', id: 'r1', summary: ['secret thinking'], content: [] } });
+    notify('item/completed', { threadId, turnId: turn?.id, item: { type: 'reasoning', id: 'r1', summary: ['secret thinking'], content: [] } });
     agentMessage(`done: ${text.trim()}`);
     complete();
   } else if (text.includes('FAIL')) {
@@ -45,7 +46,7 @@ async function runTurn(text) {
   } else if (text.includes('APPROVAL')) {
     const res = await serverRequest('item/commandExecution/requestApproval', {
       threadId,
-      turnId: turn.id,
+      turnId: turn?.id,
       itemId: 'cmd-1',
       command: 'touch x',
       cwd: process.cwd(),
@@ -54,7 +55,7 @@ async function runTurn(text) {
     agentMessage(`decision: ${res.result?.decision}`);
     complete();
   } else if (text.includes('QUESTION')) {
-    const res = await serverRequest('item/tool/requestUserInput', { threadId, turnId: turn.id, questions: [] });
+    const res = await serverRequest('item/tool/requestUserInput', { threadId, turnId: turn?.id, questions: [] });
     agentMessage(`question error: ${res.error?.code}`);
     complete();
   } else if (text.includes('STUBBORN')) {
@@ -85,11 +86,12 @@ onLines(AGENT, async (msg) => {
       send({ id, result: { thread: { id: threadId } } });
       break;
     case 'turn/start': {
-      turn = { id: `turn-${++turnSeq}` };
-      const text = params.input.map((i) => i.text).join('\n');
+      const started = { id: `turn-${++turnSeq}` };
+      turn = started;
+      const text = params.input.map((i: Json) => i.text).join('\n');
       const startTurn = () => {
-        send({ id, result: { turn: { id: turn.id, status: 'inProgress', items: [], error: null } } });
-        notify('turn/started', { threadId, turn: { id: turn.id, status: 'inProgress', items: [], error: null } });
+        send({ id, result: { turn: { id: started.id, status: 'inProgress', items: [], error: null } } });
+        notify('turn/started', { threadId, turn: { id: started.id, status: 'inProgress', items: [], error: null } });
         runTurn(text);
       };
       // INSTANT: the turn/start response and the whole turn arrive in one chunk.
@@ -103,7 +105,7 @@ onLines(AGENT, async (msg) => {
         break;
       }
       send({ id, result: { turnId: turn.id } });
-      agentMessage(`steered: ${params.input.map((i) => i.text).join('\n').trim()}`);
+      agentMessage(`steered: ${params.input.map((i: Json) => i.text).join('\n').trim()}`);
       complete();
       break;
     case 'turn/interrupt':

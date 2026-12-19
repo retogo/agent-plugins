@@ -1,16 +1,41 @@
 // Antigravity CLI via `agy acp` (Agent Client Protocol, JSON-RPC 2.0 over stdio). workspace-write only.
-import { CLIENT_NAME, CLIENT_VERSION, DelegateError } from '../contract.mjs';
-import { JsonRpcPeer, METHOD_NOT_FOUND, TransportClosedError } from '../rpc.mjs';
-import { onJsonLines } from '../proc.mjs';
+import {
+  CLIENT_NAME,
+  CLIENT_VERSION,
+  DelegateError,
+  type Adapter,
+  type AdapterContext,
+  type ApprovalAnswer,
+  type Json,
+  type Outcome,
+} from '../contract.mts';
+import { JsonRpcPeer, METHOD_NOT_FOUND, TransportClosedError } from '../rpc.mts';
+import { onJsonLines } from '../proc.mts';
+import { errorMessage } from '../errors.mts';
 
 const ACP_PROTOCOL_VERSION = 1;
 const PERMISSION_METHOD = 'session/request_permission';
 /** One-shot options only: an approval never widens into allow_always/reject_always. */
 const OPTION_KIND_BY_DECISION = { allow: 'allow_once', deny: 'reject_once' };
 
-const textPrompt = (text) => [{ type: 'text', text }];
+interface PermissionOption {
+  optionId: string;
+  kind: string;
+}
 
-function permissionOutcome(options, decision) {
+interface ConfigValue {
+  value: string;
+}
+
+interface ConfigOption {
+  id: string;
+  category: string;
+  options?: (ConfigValue | { options: ConfigValue[] })[];
+}
+
+const textPrompt = (text: string) => [{ type: 'text', text }];
+
+function permissionOutcome(options: PermissionOption[] | undefined, decision: ApprovalAnswer): object {
   if (decision === 'cancel') return { outcome: 'cancelled' };
   const kind = OPTION_KIND_BY_DECISION[decision];
   const option = options?.find((o) => o.kind === kind);
@@ -20,15 +45,11 @@ function permissionOutcome(options, decision) {
   return { outcome: 'selected', optionId: option.optionId };
 }
 
-/**
- * @param {import('../contract.mjs').AdapterContext} ctx
- * @returns {import('../contract.mjs').Adapter}
- */
-export function createAdapter(ctx) {
+export function createAdapter(ctx: AdapterContext): Adapter {
   const { job } = ctx;
   if (job.mode !== 'workspace-write') throw new DelegateError('unsupported', 'agy has no enforceable read-only mode');
   const child = ctx.spawn('agy', ['acp', '--sandbox']);
-  let sessionId = null;
+  let sessionId: string | null = null;
   let text = '';
   /** Set when a steering prompt is sent, so its answer starts a new paragraph. */
   let paragraphBreak = false;
@@ -39,10 +60,14 @@ export function createAdapter(ctx) {
    * Only set options agy advertised for this session, and only to values it lists. Options may be flat
    * or grouped. Returns the session's options after the change, since one choice can change another's values.
    */
-  async function setConfigOption(configOptions, category, value) {
+  async function setConfigOption(
+    configOptions: ConfigOption[] | undefined,
+    category: string,
+    value: string,
+  ): Promise<ConfigOption[] | undefined> {
     const option = configOptions?.find((o) => o.category === category);
     if (!option) throw new DelegateError('unsupported', `agy advertises no ${category} config option`);
-    const values = (option.options ?? []).flatMap((o) => (Array.isArray(o.options) ? o.options : [o])).map((o) => o.value);
+    const values = (option.options ?? []).flatMap((o) => ('options' in o && Array.isArray(o.options) ? o.options : [o as ConfigValue])).map((o) => o.value);
     if (!values.includes(value)) {
       throw new DelegateError('unsupported', `agy ${category} "${value}" is not offered; choose one of ${values.join(', ')}`);
     }
@@ -91,12 +116,11 @@ export function createAdapter(ctx) {
   // Each session/prompt is an epoch. A steering prompt makes earlier prompts return early,
   // so the job is only finished by the latest epoch that agy did not reject.
   let latestEpoch = 0;
-  /** @type {Map<number, import('../contract.mjs').Outcome>} */
-  const settled = new Map();
-  const rejected = new Set();
+  const settled = new Map<number, Outcome>();
+  const rejected = new Set<number>();
 
   /** Newest epoch at or below `from` that agy did not reject; 0 when there is none. */
-  function standingFrom(from) {
+  function standingFrom(from: number): number {
     let epoch = from;
     while (rejected.has(epoch)) epoch -= 1;
     return epoch;
@@ -105,12 +129,11 @@ export function createAdapter(ctx) {
   const latestStanding = () => standingFrom(latestEpoch);
 
   function finishIfLatestSettled() {
-    const epoch = latestStanding();
-    if (settled.has(epoch)) ctx.finish(settled.get(epoch));
+    const settledOutcome = settled.get(latestStanding());
+    if (settledOutcome) ctx.finish(settledOutcome);
   }
 
-  /** @returns {import('../contract.mjs').Outcome} */
-  function outcomeFor(result) {
+  function outcomeFor(result: Json): Outcome {
     if (result.stopReason === 'end_turn') {
       return { status: 'completed', exitReason: 'completed', finalText: text || null, error: null };
     }
@@ -123,7 +146,7 @@ export function createAdapter(ctx) {
     };
   }
 
-  function sendPrompt(promptText) {
+  function sendPrompt(promptText: string): void {
     latestEpoch += 1;
     const epoch = latestEpoch;
     paragraphBreak = epoch > 1;
@@ -133,8 +156,9 @@ export function createAdapter(ctx) {
         settled.set(epoch, outcomeFor(result));
         finishIfLatestSettled();
       },
-      (err) => {
-        ctx.event('prompt_failed', { epoch, message: err.message });
+      (err: unknown) => {
+        const message = errorMessage(err);
+        ctx.event('prompt_failed', { epoch, message });
         // The worker judges a dead process from its exit status.
         if (err instanceof TransportClosedError) return;
         // agy refuses a steering prompt while the prompt before it is still running. Once that earlier
@@ -147,7 +171,7 @@ export function createAdapter(ctx) {
             status: 'failed',
             exitReason: 'agent_error',
             finalText: text || null,
-            error: { code: 'agent_error', message: err.message },
+            error: { code: 'agent_error', message },
           });
         }
         finishIfLatestSettled();
@@ -166,7 +190,7 @@ export function createAdapter(ctx) {
         throw new DelegateError('unsupported', `agy answered ACP protocol version ${init.protocolVersion}; only ${ACP_PROTOCOL_VERSION} is supported`);
       }
       if (ctx.stopRequested()) return;
-      let session;
+      let session: Json;
       if (job.resumeSessionId) {
         if (!init.agentCapabilities?.loadSession) {
           throw new DelegateError('unsupported', 'agy did not advertise loadSession; cannot resume');
@@ -177,7 +201,7 @@ export function createAdapter(ctx) {
         sessionId = job.resumeSessionId;
       } else {
         session = await rpc.request('session/new', { cwd: job.cwd, mcpServers: [] });
-        sessionId = session.sessionId;
+        sessionId = session.sessionId as string;
       }
       ctx.setSession(sessionId);
       let configOptions = session?.configOptions;

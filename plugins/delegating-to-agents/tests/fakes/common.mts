@@ -2,32 +2,34 @@
 import { appendFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contract.mts';
 
-export function log(agent, entry) {
+export function log(agent: string, entry: object): void {
   if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ agent, pid: process.pid, ...entry })}\n`);
 }
 
-let batch = null;
+let batch: string[] | null = null;
 
-export function send(msg) {
+export function send(msg: object): void {
   const line = `${JSON.stringify(msg)}\n`;
   if (batch) batch.push(line);
   else process.stdout.write(line);
 }
 
 /** Emit every message `fn` sends in one stdout write, so the reader receives them in a single chunk. */
-export function sendTogether(fn) {
-  batch = [];
+export function sendTogether(fn: () => void): void {
+  const lines: string[] = [];
+  batch = lines;
   try {
     fn();
   } finally {
-    const out = batch.join('');
+    const out = lines.join('');
     batch = null;
     process.stdout.write(out);
   }
 }
 
-export function onLines(agent, handler) {
+export function onLines(agent: string, handler: (msg: Json) => void): void {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {
     if (!line.trim()) return;
@@ -44,7 +46,7 @@ export function onLines(agent, handler) {
 let stubborn = false;
 
 /** For cancel tests: ignore SIGTERM and stdin EOF, and keep a grandchild in the same process group. */
-export function becomeStubborn(agent) {
+export function becomeStubborn(agent: string): void {
   stubborn = true;
   process.on('SIGTERM', () => log(agent, { event: 'sigterm_ignored' }));
   const child = spawn('sleep', ['300'], { stdio: 'ignore' });
@@ -52,4 +54,4 @@ export function becomeStubborn(agent) {
   setInterval(() => {}, 1000);
 }
 
-export const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+export const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

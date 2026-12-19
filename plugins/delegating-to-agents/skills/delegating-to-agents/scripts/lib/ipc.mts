@@ -1,16 +1,14 @@
 // Private Unix socket control channel: one JSON request line, one JSON response line per connection.
 import { chmodSync } from 'node:fs';
-import { createConnection, createServer } from 'node:net';
+import { createConnection, createServer, type Server } from 'node:net';
 import { createInterface } from 'node:readline';
-import { DelegateError } from './contract.mjs';
+import { DelegateError, type ControlRequest, type Json } from './contract.mts';
+import { errnoCode, errorMessage } from './errors.mts';
 
 const CLIENT_TIMEOUT_MS = 5000;
 
-/**
- * @param {string} socketPath
- * @param {(req: any) => Promise<any>} handler returns the response body; DelegateError becomes {ok:false}
- */
-export function serve(socketPath, handler) {
+/** `handler` returns the response body; a DelegateError it throws becomes {ok:false}. */
+export function serve(socketPath: string, handler: (req: ControlRequest) => Promise<object>): Promise<Server> {
   const server = createServer((conn) => {
     const rl = createInterface({ input: conn, crlfDelay: Infinity });
     rl.once('line', async (line) => {
@@ -19,7 +17,7 @@ export function serve(socketPath, handler) {
       try {
         reply = { ok: true, ...(await handler(JSON.parse(line))) };
       } catch (err) {
-        const error = err instanceof DelegateError ? err : new DelegateError('internal', err?.message ?? String(err));
+        const error = err instanceof DelegateError ? err : new DelegateError('internal', errorMessage(err));
         reply = { ok: false, error };
       }
       conn.end(`${JSON.stringify(reply)}\n`);
@@ -36,7 +34,7 @@ export function serve(socketPath, handler) {
 }
 
 /** Send one request. Rejects with DelegateError('worker_unreachable') when nobody is listening. */
-export function request(socketPath, body, timeoutMs = CLIENT_TIMEOUT_MS) {
+export function request(socketPath: string, body: ControlRequest, timeoutMs = CLIENT_TIMEOUT_MS): Promise<Json> {
   return new Promise((resolveReq, rejectReq) => {
     const conn = createConnection(socketPath);
     let buffer = '';
@@ -59,7 +57,7 @@ export function request(socketPath, body, timeoutMs = CLIENT_TIMEOUT_MS) {
     });
     conn.on('error', (err) => {
       clearTimeout(timer);
-      rejectReq(new DelegateError('worker_unreachable', `worker socket unavailable: ${('code' in err ? err.code : err.message)}`));
+      rejectReq(new DelegateError('worker_unreachable', `worker socket unavailable: ${errnoCode(err) ?? err.message}`));
     });
   });
 }

@@ -1,5 +1,6 @@
 // Fake `agy acp` (Agent Client Protocol, JSON-RPC 2.0). Behaviour is chosen by prompt keywords and FAKE_AGY_* env.
-import { log, send, onLines, delay } from './common.mjs';
+import { log, send, onLines, delay } from './common.mts';
+import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contract.mts';
 
 const AGENT = 'agy';
 log(AGENT, { argv: process.argv.slice(2) });
@@ -7,24 +8,25 @@ if (process.argv[2] !== 'acp') process.exit(64);
 
 const STEER_LATENCY_MS = 300;
 const SLOW_PROMPT_MS = 1500;
-let sessionId = null;
+let sessionId: string | null = null;
 let nextServerId = 500;
-const serverWaiters = new Map();
-const activePrompts = []; // ids of pending session/prompt requests
-let waitingSteer = null;
+const serverWaiters = new Map<number, (msg: Json) => void>();
+/** Ids of pending session/prompt requests. */
+const activePrompts: number[] = [];
+let waitingSteer: number | null = null;
 let awaitingPermission = false;
 
-const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
-const replyError = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
-const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
-const chunk = (text) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
-const serverRequest = (method, params) =>
-  new Promise((resolveReq) => {
+const reply = (id: number, result: object) => send({ jsonrpc: '2.0', id, result });
+const replyError = (id: number, code: number, message: string) => send({ jsonrpc: '2.0', id, error: { code, message } });
+const update = (u: object) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+const chunk = (text: string) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+const serverRequest = (method: string, params: object) =>
+  new Promise<Json>((resolveReq) => {
     const id = nextServerId++;
     serverWaiters.set(id, resolveReq);
     send({ jsonrpc: '2.0', id, method, params });
   });
-const endPrompt = (id, stopReason = 'end_turn') => {
+const endPrompt = (id: number, stopReason = 'end_turn') => {
   activePrompts.splice(activePrompts.indexOf(id), 1);
   reply(id, { stopReason });
 };
@@ -50,7 +52,7 @@ const sessionResult = () => ({
   configOptions: configOptions(),
 });
 
-async function runPrompt(id, text) {
+async function runPrompt(id: number, text: string): Promise<void> {
   if (waitingSteer) {
     // Steering prompt: the earlier prompt ends first, the steering prompt finishes later.
     const earlier = waitingSteer;
@@ -143,7 +145,7 @@ onLines(AGENT, (msg) => {
         break;
       }
       activePrompts.push(id);
-      runPrompt(id, params.prompt.map((p) => p.text).join('\n'));
+      runPrompt(id, params.prompt.map((p: Json) => p.text).join('\n'));
       break;
     case 'session/cancel':
       for (const pid of [...activePrompts]) endPrompt(pid, 'cancelled');

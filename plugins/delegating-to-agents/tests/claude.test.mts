@@ -1,6 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSandbox } from './helpers.mjs';
+import type { Json } from '../skills/delegating-to-agents/scripts/lib/contract.mts';
+import { createSandbox } from './helpers.mts';
 
 const sb = createSandbox();
 after(() => sb.cleanup());
@@ -19,7 +20,7 @@ test('T13 claude read-only success uses stream-json, read tools only, and ignore
 
   const argv = claudeArgv();
   assert.deepEqual(argv.slice(0, 6), ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']);
-  const flag = (name) => argv[argv.indexOf(name) + 1];
+  const flag = (name: string) => argv[argv.indexOf(name) + 1];
   assert.ok(argv.includes('--restricted'));
   assert.ok(argv.includes('--strict-mcp-config'));
   assert.equal(flag('--mcp-config'), '{"mcpServers":{}}');
@@ -56,7 +57,7 @@ test('T15 claude error result fails the job with its subtype', async () => {
   const done = await sb.waitTerminal(json.jobId);
   assert.equal(done.status, 'failed');
   assert.equal(done.exitReason, 'agent_error');
-  assert.equal(done.error.details.subtype, 'error_during_execution');
+  assert.equal((done.error!.details as Json).subtype, 'error_during_execution');
   assert.equal(done.finalText, null);
 });
 
@@ -66,8 +67,8 @@ test('T16 claude can_use_tool is relayed; deny answers control_response; unknown
   const [pending] = waiting.pendingApprovals;
   assert.equal(pending.requestId, 'perm-1');
   assert.equal(pending.kind, 'can_use_tool');
-  assert.deepEqual(pending.request.input, { command: 'touch x' });
-  assert.equal(pending.request.tool_name, 'Bash');
+  assert.deepEqual((pending.request as Json).input, { command: 'touch x' });
+  assert.equal((pending.request as Json).tool_name, 'Bash');
 
   const hookReply = sb.fakeLog().find((e) => e.event === 'hook_reply');
   assert.equal(hookReply.response.subtype, 'error');
@@ -106,6 +107,19 @@ test('T17 claude cancel sends interrupt; resume passes the explicit session id',
   assert.equal(argv[argv.indexOf('--effort') + 1], 'high');
   const firstInput = claudeInputs().filter((m) => m.type === 'user').at(-1);
   assert.equal(firstInput.session_id, 'sess-new');
+});
+
+test('T32 claude start --session continues a session that no job created', async () => {
+  const { json, code, stdout } = sb.start('claude', 'SUCCESS adopted', ['--session', 'sess-user']);
+  assert.equal(code, 0, stdout);
+  const done = await sb.waitTerminal(json.jobId);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.parentJobId, null);
+  assert.equal(done.resumeSessionId, 'sess-user');
+  assert.equal(done.sessionId, 'sess-user');
+  assert.equal(done.mode, 'read-only');
+  const argv = claudeArgv();
+  assert.equal(argv[argv.indexOf('--resume') + 1], 'sess-user');
 });
 
 test('claude nonzero exit overrides an otherwise successful result', async () => {

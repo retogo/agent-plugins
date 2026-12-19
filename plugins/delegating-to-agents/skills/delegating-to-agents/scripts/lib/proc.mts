@@ -1,15 +1,22 @@
 // Agent process lifecycle: own process group, JSONL stdout, group termination.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import type { Readable, Writable } from 'node:stream';
+import type { AgentProcess, Json } from './contract.mts';
+import { errnoCode } from './errors.mts';
 
 const GROUP_POLL_MS = 50;
 
 /** Spawn the agent CLI as leader of a new process group so the whole tree can be signalled. */
-export function spawnAgent(command, args, { cwd, env, stderrFd }) {
-  return spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', stderrFd] });
+export function spawnAgent(
+  command: string,
+  args: string[],
+  { cwd, env, stderrFd }: { cwd: string; env: NodeJS.ProcessEnv; stderrFd: number },
+): AgentProcess {
+  return spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', stderrFd] }) as AgentProcess;
 }
 
-export function onJsonLines(stream, onMessage, onInvalid) {
+export function onJsonLines(stream: Readable, onMessage: (msg: Json) => void, onInvalid: (line: string) => void): void {
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   rl.on('line', (line) => {
     if (!line.trim()) return;
@@ -24,17 +31,17 @@ export function onJsonLines(stream, onMessage, onInvalid) {
   });
 }
 
-export function writeJson(stream, msg) {
+export function writeJson(stream: Writable, msg: unknown): void {
   if (stream.writable) stream.write(`${JSON.stringify(msg)}\n`);
 }
 
 /** True while any process in the group exists. Only call with a pgid this worker created. */
-export function groupAlive(pgid) {
+export function groupAlive(pgid: number): boolean {
   try {
     process.kill(-pgid, 0);
     return true;
   } catch (err) {
-    return err.code === 'EPERM';
+    return errnoCode(err) === 'EPERM';
   }
 }
 
@@ -42,16 +49,17 @@ export function groupAlive(pgid) {
  * Signal the whole group. Returns the errno code when the group could not be signalled (e.g. EPERM),
  * or null when it was signalled or is already gone.
  */
-export function signalGroup(pgid, signal) {
+export function signalGroup(pgid: number, signal: NodeJS.Signals): string | null {
   try {
     process.kill(-pgid, signal);
     return null;
   } catch (err) {
-    return err.code === 'ESRCH' ? null : err.code;
+    const { code } = err as { code: string };
+    return code === 'ESRCH' ? null : code;
   }
 }
 
-export async function waitUntil(predicate, timeoutMs) {
+export async function waitUntil(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return true;

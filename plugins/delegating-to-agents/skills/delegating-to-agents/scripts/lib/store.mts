@@ -2,7 +2,8 @@ import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFi
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { DelegateError } from './contract.mjs';
+import { DelegateError, type JobState } from './contract.mts';
+import { errnoCode } from './errors.mts';
 
 const STATE_SUBDIR = join('agent-plugins', 'delegating-to-agents');
 const PRIVATE_DIR_MODE = 0o700;
@@ -11,11 +12,7 @@ const MAX_SOCKET_PATH_BYTES = 100;
 const SOCKET_NAME_CHARS = 16;
 const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/**
- * @param {string|undefined} stateDirOption
- * @param {NodeJS.ProcessEnv} env
- */
-export function resolveStateRoot(stateDirOption, env) {
+export function resolveStateRoot(stateDirOption: string | undefined, env: NodeJS.ProcessEnv): string {
   if (stateDirOption !== undefined) {
     if (!isAbsolute(stateDirOption)) throw new DelegateError('usage', '--state-dir must be an absolute path');
     return stateDirOption;
@@ -26,7 +23,7 @@ export function resolveStateRoot(stateDirOption, env) {
 }
 
 /** Create (or verify) a directory only the current user can enter. */
-export function ensurePrivateDir(dir) {
+export function ensurePrivateDir(dir: string): string {
   mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink()) throw new DelegateError('internal', `${dir} is not a real directory`);
@@ -37,30 +34,29 @@ export function ensurePrivateDir(dir) {
   return dir;
 }
 
-export function assertJobId(jobId) {
-  if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId)) {
+export function assertJobId(jobId: string): string {
+  if (!JOB_ID_RE.test(jobId)) {
     throw new DelegateError('usage', `invalid job id: ${jobId}`);
   }
   return jobId;
 }
 
-export const jobDir = (root, jobId) => join(root, 'jobs', assertJobId(jobId));
-export const statePath = (root, jobId) => join(jobDir(root, jobId), 'state.json');
+export const jobDir = (root: string, jobId: string): string => join(root, 'jobs', assertJobId(jobId));
+export const statePath = (root: string, jobId: string): string => join(jobDir(root, jobId), 'state.json');
 
-/** @returns {import('./contract.mjs').JobState} */
-export function readState(root, jobId) {
+export function readState(root: string, jobId: string): JobState {
   let text;
   try {
     text = readFileSync(statePath(root, jobId), 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') throw new DelegateError('not_found', `job not found: ${jobId}`);
+    if (errnoCode(err) === 'ENOENT') throw new DelegateError('not_found', `job not found: ${jobId}`);
     throw err;
   }
   return JSON.parse(text);
 }
 
 /** Atomically replace state.json via rename. */
-export function writeState(root, state) {
+export function writeState(root: string, state: JobState): void {
   const target = statePath(root, state.jobId);
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
@@ -69,21 +65,23 @@ export function writeState(root, state) {
 
 /** Append-only event log with a monotonically increasing seq. Single writer: the worker. */
 export class EventLog {
-  constructor(path) {
-    this.path = path;
-    this.seq = 0;
+  readonly #path: string;
+  #seq = 0;
+
+  constructor(path: string) {
+    this.#path = path;
   }
 
-  append(type, payload = {}) {
-    this.seq += 1;
-    appendFileSync(this.path, `${JSON.stringify({ seq: this.seq, ts: new Date().toISOString(), type, payload })}\n`, {
+  append(type: string, payload: unknown = {}): void {
+    this.#seq += 1;
+    appendFileSync(this.#path, `${JSON.stringify({ seq: this.#seq, ts: new Date().toISOString(), type, payload })}\n`, {
       mode: 0o600,
     });
   }
 }
 
 /** Short socket path in a private runtime directory (state paths can exceed sun_path limits). */
-export function socketPathFor(env, jobId) {
+export function socketPathFor(env: NodeJS.ProcessEnv, jobId: string): string {
   const runtime = env.XDG_RUNTIME_DIR && isAbsolute(env.XDG_RUNTIME_DIR) ? env.XDG_RUNTIME_DIR : tmpdir();
   const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
   const dir = ensurePrivateDir(join(runtime, `d2a-${uid}`));

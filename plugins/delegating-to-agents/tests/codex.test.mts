@@ -1,6 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSandbox, isAlive } from './helpers.mjs';
+import type { Json } from '../skills/delegating-to-agents/scripts/lib/contract.mts';
+import { createSandbox, isAlive } from './helpers.mts';
 
 const sb = createSandbox();
 after(() => sb.cleanup());
@@ -68,14 +69,14 @@ test('T06 codex failures: failed turn, crashed process, missing executable', asy
   const f = await sb.waitTerminal(failed.json.jobId);
   assert.equal(f.status, 'failed');
   assert.equal(f.exitReason, 'agent_error');
-  assert.equal(f.error.message, 'boom');
+  assert.equal(f.error!.message, 'boom');
   assert.equal(f.finalText, 'partial');
 
   const crashed = sb.start('codex', 'EXIT');
   const c = await sb.waitTerminal(crashed.json.jobId);
   assert.equal(c.status, 'failed');
   assert.equal(c.exitReason, 'child_exit');
-  assert.match(c.error.message, /code 3/);
+  assert.match(c.error!.message, /code 3/);
 
   const missing = sb.run(['start', '--agent', 'codex', '--cwd', sb.root, '--prompt-file', sb.prompt('SUCCESS')], {
     env: { PATH: '/nonexistent' },
@@ -84,7 +85,7 @@ test('T06 codex failures: failed turn, crashed process, missing executable', asy
   const m = await sb.waitTerminal(missing.json.jobId);
   assert.equal(m.status, 'failed');
   assert.equal(m.exitReason, 'spawn_error');
-  assert.match(m.error.message, /codex/);
+  assert.match(m.error!.message, /codex/);
   const r = sb.run(['result', missing.json.jobId]);
   assert.equal(r.code, 0);
   assert.equal(r.json.status, 'failed');
@@ -97,8 +98,8 @@ test('T07 codex workspace-write approval is relayed with the full request and st
   assert.equal(waiting.pendingApprovals.length, 1);
   const pending = waiting.pendingApprovals[0];
   assert.equal(pending.kind, 'item/commandExecution/requestApproval');
-  assert.equal(pending.request.command, 'touch x');
-  assert.equal(pending.request.reason, 'needs write');
+  assert.equal((pending.request as Json).command, 'touch x');
+  assert.equal((pending.request as Json).reason, 'needs write');
 
   const steer = sb.run(['steer', jobId, '--message-file', sb.prompt('hurry')]);
   assert.equal(steer.code, 4, steer.stdout);
@@ -148,7 +149,7 @@ test('T09 codex cancel interrupts the turn, waits for exit, then refuses further
   const interrupt = sb.fakeLog().find((e) => e.recv?.method === 'turn/interrupt');
   assert.deepEqual(interrupt.recv.params, { threadId: 'thr-new', turnId: 'turn-1' });
   const st = sb.state(jobId);
-  assert.ok(!isAlive(-st.worker.childPgid), 'agent process group must be gone');
+  assert.ok(!isAlive(-st.worker.childPgid!), 'agent process group must be gone');
   const types = sb.events(jobId).map((e) => e.type);
   assert.ok(types.indexOf('process_exit') < types.indexOf('job_finished'));
 
@@ -183,6 +184,19 @@ test('T12 codex resume reuses the explicit thread in a new read-only job and lea
   const refused = sb.run(['resume', running.json.jobId, '--prompt-file', sb.prompt('SUCCESS')]);
   assert.equal(refused.code, 4, refused.stdout);
   sb.run(['cancel', running.json.jobId]);
+});
+
+test('T34 codex start --session resumes the given thread under the read-only sandbox', async () => {
+  const { json, code, stdout } = sb.start('codex', 'SUCCESS adopted', ['--session', 'thr-user']);
+  assert.equal(code, 0, stdout);
+  const done = await sb.waitTerminal(json.jobId);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.parentJobId, null);
+  assert.equal(done.resumeSessionId, 'thr-user');
+  const resumeReq = sb.fakeLog().filter((e) => e.recv?.method === 'thread/resume').at(-1).recv;
+  assert.equal(resumeReq.params.threadId, 'thr-user');
+  assert.equal(resumeReq.params.sandbox, 'read-only');
+  assert.equal(resumeReq.params.approvalPolicy, 'never');
 });
 
 test('T27 codex turn that completes in the same chunk as the turn/start response still finishes the job', async () => {

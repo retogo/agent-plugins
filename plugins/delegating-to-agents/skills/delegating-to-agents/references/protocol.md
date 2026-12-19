@@ -2,9 +2,9 @@
 
 ## 構成
 
-- `scripts/delegate.mjs`: CLI。引数を検証し、ロックを取り、state を作って worker を起動する。以降の操作は socket 経由で worker に送る。
-- `scripts/worker.mjs`: ジョブごとに1つの detached プロセス。委譲先 CLI を1つだけ、専用のプロセスグループで起動する。events.jsonl に書き込むのは worker だけ。state.json も実行中は worker だけが書く。delegate.mjs が書くのは、ジョブ作成時の初期状態、worker が ready になる前に終了したときの `failed`、`cancel` が確定する `lost` の3つに限る。
-- `scripts/lib/adapters/{codex,claude,agy}.mjs`: CLI ごとのプロトコルの違いを吸収する。インターフェースは `lib/contract.mjs` の JSDoc `Adapter` / `AdapterContext`。
+- `scripts/delegate.mts`: CLI。引数を検証し、ロックを取り、state を作って worker を起動する。以降の操作は socket 経由で worker に送る。
+- `scripts/worker.mts`: ジョブごとに1つの detached プロセス。委譲先 CLI を1つだけ、専用のプロセスグループで起動する。events.jsonl に書き込むのは worker だけ。state.json も実行中は worker だけが書く。delegate.mts が書くのは、ジョブ作成時の初期状態、worker が ready になる前に終了したときの `failed`、`cancel` が確定する `lost` の3つに限る。
+- `scripts/lib/adapters/{codex,claude,agy}.mts`: CLI ごとのプロトコルの違いを吸収する。インターフェースは `lib/contract.mts` の `Adapter` / `AdapterContext`。
 
 ## 保存場所
 
@@ -47,7 +47,7 @@ SIGKILL の後もグループが残った場合は `failed` / `worker_error` と
 ## ロック
 
 - writer ロック: `workspace-write` のジョブが取る。キーは `git rev-parse --show-toplevel` の realpath（git 管理外なら cwd の realpath）。同じ checkout の別サブディレクトリでも競合し、別の worktree なら競合しない。read-only のジョブは取らない。
-- session ロック: `resume` のジョブが取る。キーは `<agent>:<sessionId>`。
+- session ロック: `resume` と `start --session` のジョブが取る。キーは `<agent>:<sessionId>`。このスキルのジョブ同士の競合だけを防ぎ、利用者が直接開いた CLI は検出しない。
 - ロックを解放するのは、ロックファイルに記録された jobId のジョブだけ。古いロックを自動で回収することはない。
 
 ## CLI ごとの対応
@@ -92,6 +92,8 @@ SIGKILL の後もグループが残った場合は `failed` / `worker_error` と
 
 ## 検証範囲
 
-Linux で Codex CLI 0.174.0、Claude Code 2.1.339、agy 1.5.25 の起動・結果取得・実行中の steer・セッション再開・キャンセルを確認している。agy の承認中継も実機で確認した。macOS は未検証。
+Linux で Codex CLI 0.174.0、Claude Code 2.1.339、agy 1.5.25 の起動・結果取得・実行中の steer・セッション再開・キャンセルを確認している。agy の承認中継も実機で確認した。
+
+macOS で Codex CLI 0.179.0 と Claude Code 2.1.353 の起動・結果取得・`start --session` による引き継ぎを、read-only で確認している。macOS での agy と、実機での steer・キャンセル・承認中継は未検証。
 
 モデルと effort の明示指定、各 CLI の承認イベントの全種類、異常終了時の挙動は fake CLI の結合テストで検証する。agy の configOptions に category `model` / `thought_level` があることは実機で確認している。

@@ -1,12 +1,32 @@
 #!/usr/bin/env node
 // Detached per-job worker: owns one agent process group, the control socket, state.json and events.jsonl.
 import { closeSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
-import { DEPTH_ENV, DelegateError, STOP_TIMINGS_MS } from './lib/contract.mjs';
-import { serve } from './lib/ipc.mjs';
-import { releaseLocks } from './lib/locks.mjs';
-import { groupAlive, signalGroup, spawnAgent, waitUntil } from './lib/proc.mjs';
-import { RpcError } from './lib/rpc.mjs';
-import { EventLog, readState, writeState } from './lib/store.mjs';
+import type { Server } from 'node:net';
+import {
+  DEPTH_ENV,
+  DelegateError,
+  STOP_TIMINGS_MS,
+  type Adapter,
+  type AdapterContext,
+  type AgentProcess,
+  type ApprovalRequest,
+  type ControlRequest,
+  type ExitInfo,
+  type ExitReason,
+  type JobState,
+  type Outcome,
+} from './lib/contract.mts';
+import { errorMessage } from './lib/errors.mts';
+import { serve } from './lib/ipc.mts';
+import { releaseLocks } from './lib/locks.mts';
+import { groupAlive, signalGroup, spawnAgent, waitUntil } from './lib/proc.mts';
+import { RpcError } from './lib/rpc.mts';
+import { EventLog, readState, writeState } from './lib/store.mts';
+
+type StopReason = 'cancelled' | 'timeout';
+/** What the job ends with: the agent's own outcome, or a cancellation, which only the worker decides. */
+type FinalOutcome = Omit<Outcome, 'status'> & { status: Outcome['status'] | 'cancelled' };
+
 const READY_FD = 3;
 const {
   protocolCancelGrace: PROTOCOL_CANCEL_GRACE_MS,
@@ -19,61 +39,62 @@ const {
 const [root, jobId] = process.argv.slice(2);
 let state = readState(root, jobId);
 const events = new EventLog(state.paths.events);
-const approvals = new Map();
+const approvals = new Map<string, ApprovalRequest['respond']>();
 const now = () => new Date().toISOString();
 
-let adapter = null;
-let child = null;
+let adapter: Adapter | null = null;
+let child: AgentProcess | null = null;
 let childExited = false;
-let exitInfo = { code: null, signal: null };
-/** @type {import('./lib/contract.mjs').Outcome|null} */
-let outcome = null;
-let stopReason = null;
+let exitInfo: ExitInfo = { code: null, signal: null };
+let outcome: Outcome | null = null;
+let stopReason: StopReason | null = null;
 let shuttingDown = false;
-let server = null;
+let server: Server | null = null;
 
-function update(patch) {
+function update(patch: Partial<JobState>): void {
   state = { ...state, ...patch, updatedAt: now() };
   writeState(root, state);
 }
 
-function setOutcome(next) {
+function setOutcome(next: Outcome): void {
   if (!outcome) outcome = next;
   shutdown();
 }
 
-function failureOutcome(exitReason, message, details) {
+function failureOutcome(exitReason: ExitReason, message: string, details?: unknown): Outcome {
   return { status: 'failed', exitReason, finalText: null, error: { code: exitReason, message, ...(details ? { details } : {}) } };
 }
 
-/** @type {import('./lib/contract.mjs').AdapterContext} */
-const ctx = {
+const ctx: AdapterContext = {
   job: state,
   spawn(command, args) {
     const stderrFd = openSync(state.paths.stderr, 'a', 0o600);
-    child = spawnAgent(command, args, { cwd: state.cwd, env: { ...process.env, [DEPTH_ENV]: '1' }, stderrFd });
+    const proc = spawnAgent(command, args, { cwd: state.cwd, env: { ...process.env, [DEPTH_ENV]: '1' }, stderrFd });
+    child = proc;
     closeSync(stderrFd);
-    child.stdin.on('error', (err) => events.append('stdin_error', { message: err.message }));
-    child.on('error', (err) => {
+    proc.stdin.on('error', (err) => events.append('stdin_error', { message: err.message }));
+    proc.on('error', (err) => {
       events.append('spawn_error', { command, message: err.message });
-      if (!child.pid) {
+      if (!proc.pid) {
         childExited = true;
         setOutcome(failureOutcome('spawn_error', `${command} could not be started: ${err.message}`));
       }
     });
-    child.on('exit', (code, signal) => {
+    proc.on('exit', (code, signal) => {
       childExited = true;
       exitInfo = { code, signal };
       events.append('process_exit', exitInfo);
-      /** @type {Promise<void>} */
-      const drained = new Promise((r) => (child.stdout.readableEnded ? r() : child.stdout.once('end', r)));
+      const drained = new Promise<void>((r) => {
+        if (proc.stdout.readableEnded) r();
+        else proc.stdout.once('end', r);
+      });
       Promise.race([drained, new Promise((r) => setTimeout(r, STDOUT_DRAIN_MS))]).then(onChildExit);
     });
-    if (child.pid) {
-      update({ worker: { ...state.worker, childPid: child.pid, childPgid: child.pid } });
-      events.append('process_spawned', { command, args, pid: child.pid });
+    if (proc.pid) {
+      update({ worker: { ...state.worker, childPid: proc.pid, childPgid: proc.pid } });
+      events.append('process_spawned', { command, args, pid: proc.pid });
     }
-    return child;
+    return proc;
   },
   event: (type, payload) => events.append(type, payload),
   setSession(sessionId) {
@@ -107,7 +128,7 @@ const ctx = {
   stopRequested: () => Boolean(stopReason) || shuttingDown,
 };
 
-function removePending(requestId) {
+function removePending(requestId: string): void {
   const pendingApprovals = state.pendingApprovals.filter((p) => p.requestId !== requestId);
   const status = state.status === 'waiting_approval' && pendingApprovals.length === 0 ? 'running' : state.status;
   update({ pendingApprovals, status });
@@ -123,7 +144,7 @@ function onChildExit() {
   shutdown();
 }
 
-function stop(reason) {
+function stop(reason: StopReason): void {
   if (stopReason || shuttingDown) return;
   stopReason = reason;
   update({ status: 'cancelling', pendingApprovals: [] });
@@ -135,13 +156,13 @@ function stop(reason) {
     try {
       respond('cancel');
     } catch (err) {
-      events.append('approval_cancel_failed', { requestId, message: err.message });
+      events.append('approval_cancel_failed', { requestId, message: errorMessage(err) });
     }
   }
   waitUntil(() => shuttingDown || childExited, PROTOCOL_CANCEL_GRACE_MS).then(() => shutdown());
 }
 
-function signal(pgid, name, extra = {}) {
+function signal(pgid: number, name: NodeJS.Signals, extra: object = {}): void {
   events.append('signal', { signal: name, pgid, ...extra });
   const failure = signalGroup(pgid, name);
   if (failure) events.append('signal_failed', { signal: name, pgid, code: failure });
@@ -151,7 +172,7 @@ async function terminateProcessGroup() {
   if (!child?.pid) return;
   const pgid = child.pid;
   if (!childExited) {
-    adapter.closeInput();
+    adapter?.closeInput();
     if (!(await waitUntil(() => childExited, EXIT_AFTER_INPUT_CLOSED_MS))) {
       signal(pgid, 'SIGTERM');
       if (!(await waitUntil(() => childExited, SIGTERM_GRACE_MS))) {
@@ -169,7 +190,7 @@ async function terminateProcessGroup() {
   }
 }
 
-function finalOutcome() {
+function finalOutcome(): FinalOutcome | null {
   if (stopReason === 'cancelled') {
     return { status: 'cancelled', exitReason: 'cancelled', finalText: outcome?.finalText ?? null, error: null };
   }
@@ -196,13 +217,14 @@ async function shutdown() {
   process.exit(0);
 }
 
-async function handleControl(req) {
+async function handleControl(req: ControlRequest): Promise<object> {
   switch (req.op) {
     case 'status':
       return { job: state, workerAlive: true };
     case 'steer': {
       if (stopReason || shuttingDown) throw new DelegateError('invalid_state', 'job is finishing; steer refused');
       if (state.status !== 'running') throw new DelegateError('invalid_state', `cannot steer while ${state.status}`);
+      if (!adapter) throw new DelegateError('invalid_state', 'agent has not started yet');
       const ack = await adapter.steer(req.text);
       events.append('steer', { text: req.text, ...ack });
       return { steer: ack, status: state.status };
@@ -223,14 +245,14 @@ async function handleControl(req) {
       stop('cancelled');
       return { accepted: true, status: state.status };
     default:
-      throw new DelegateError('usage', `unknown op ${req.op}`);
+      throw new DelegateError('usage', `unknown op ${(req as { op: string }).op}`);
   }
 }
 
-function adapterStartFailure(err) {
+function adapterStartFailure(err: unknown): Outcome {
   if (err instanceof DelegateError && err.code === 'unsupported') return failureOutcome('unsupported', err.message);
   if (err instanceof RpcError) return failureOutcome('agent_error', err.message, err.rpc);
-  return failureOutcome('worker_error', err?.message ?? String(err));
+  return failureOutcome('worker_error', errorMessage(err));
 }
 
 /** Exit code when the worker dies during its own shutdown; state stays non-terminal and status reports lost. */
@@ -253,10 +275,10 @@ closeSync(READY_FD);
 
 setTimeout(() => stop('timeout'), state.timeoutSec * 1000);
 try {
-  const { createAdapter } = await import(`./lib/adapters/${state.agent}.mjs`);
+  const { createAdapter }: { createAdapter: (ctx: AdapterContext) => Adapter } = await import(`./lib/adapters/${state.agent}.mts`);
   if (!ctx.stopRequested()) adapter = createAdapter(ctx);
   await adapter?.start(readFileSync(state.paths.prompt, 'utf8'));
 } catch (err) {
-  events.append('start_failed', { message: err.message });
+  events.append('start_failed', { message: errorMessage(err) });
   if (!childExited) setOutcome(adapterStartFailure(err));
 }

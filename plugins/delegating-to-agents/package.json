@@ -4,19 +4,20 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=4 \"tests/*.test.mjs\"",
-    "check": "node tests/check.mjs",
+    "test": "node --test --test-concurrency=4 \"tests/*.test.mts\"",
+    "check": "node tests/check.mts",
     "verify": "npm run check && npm run typecheck && npm run lint && npm test",
     "typecheck": "tsc --project tsconfig.json",
     "lint": "eslint ."
   },
   "devDependencies": {
-    "typescript": "7.0.2",
+    "@eslint/js": "10.0.1",
     "@types/node": "26.6.11",
     "eslint": "10.16.0",
-    "@eslint/js": "10.0.1"
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0"
   }
 }

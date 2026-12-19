@@ -1,5 +1,6 @@
 // Fake `claude -p --input-format stream-json --output-format stream-json`. Behaviour is chosen by prompt keywords.
-import { log, send, sendTogether, onLines, becomeStubborn } from './common.mjs';
+import { log, send, sendTogether, onLines, becomeStubborn } from './common.mts';
+import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contract.mts';
 
 const AGENT = 'claude';
 const argv = process.argv.slice(2);
@@ -9,19 +10,19 @@ const sessionId = resumeIdx >= 0 ? argv[resumeIdx + 1] : 'sess-new';
 let initialized = false;
 let waitingSteer = false;
 let hanging = false;
-const controlWaiters = new Map();
+const controlWaiters = new Map<string, (msg: Json) => void>();
 
-const result = (text, { subtype = 'success', isError = false } = {}) =>
+const result = (text: string | undefined, { subtype = 'success', isError = false } = {}) =>
   send({ type: 'result', subtype, is_error: isError, ...(text === undefined ? {} : { result: text }), session_id: sessionId });
-const assistant = (content) =>
+const assistant = (content: object[]) =>
   send({ type: 'assistant', message: { role: 'assistant', content }, parent_tool_use_id: null, session_id: sessionId });
-const controlRequest = (requestId, request) =>
-  new Promise((resolveReq) => {
+const controlRequest = (requestId: string, request: object) =>
+  new Promise<Json>((resolveReq) => {
     controlWaiters.set(requestId, resolveReq);
     send({ type: 'control_request', request_id: requestId, request });
   });
 
-async function handlePrompt(text) {
+async function handlePrompt(text: string): Promise<void> {
   if (text.includes('EXIT_ERROR')) {
     process.exitCode = 1;
     result('incomplete success');

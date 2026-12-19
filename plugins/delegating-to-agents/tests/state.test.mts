@@ -2,14 +2,14 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createSandbox, SKILL_DIR } from './helpers.mjs';
-import { validate } from './schema.mjs';
+import { createSandbox, SKILL_DIR } from './helpers.mts';
+import { validate } from './schema.mts';
 
 const sb = createSandbox();
 after(() => sb.cleanup());
 
 const schema = JSON.parse(readFileSync(join(SKILL_DIR, 'references', 'state.schema.json'), 'utf8'));
-const startNoStateDir = (env) =>
+const startNoStateDir = (env: NodeJS.ProcessEnv) =>
   sb.run(['start', '--agent', 'codex', '--cwd', sb.root, '--prompt-file', sb.prompt('SUCCESS')], { stateDir: false, env });
 
 test('T03 state lives under XDG_STATE_HOME or HOME/.local/state, socket dir is private, state matches schema', async () => {

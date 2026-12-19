@@ -1,6 +1,13 @@
 import js from '@eslint/js';
-export default [
+import tseslint from 'typescript-eslint';
+
+export default tseslint.config(
   { ignores: ['node_modules/**'] },
   js.configs.recommended,
-  { languageOptions: { globals: { process: 'readonly', Buffer: 'readonly', console: 'readonly', setTimeout: 'readonly', clearTimeout: 'readonly', setInterval: 'readonly', clearInterval: 'readonly' } }, rules: { 'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', ignoreRestSiblings: true }] } },
-];
+  tseslint.configs.recommended,
+  {
+    rules: {
+      '@typescript-eslint/no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', ignoreRestSiblings: true }],
+    },
+  },
+);
