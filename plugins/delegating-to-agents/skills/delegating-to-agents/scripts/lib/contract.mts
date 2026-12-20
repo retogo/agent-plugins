@@ -59,7 +59,7 @@ export const MAX_DEPTH_LIMIT = 3;
 export const DEPTH_ENV = 'DELEGATING_TO_AGENTS_DEPTH';
 export const MAX_DEPTH_ENV = 'DELEGATING_TO_AGENTS_MAX_DEPTH';
 export const CLIENT_NAME = 'delegating-to-agents';
-export const CLIENT_VERSION = '0.2.0';
+export const CLIENT_VERSION = '0.3.0';
 
 export class DelegateError extends Error {
   readonly code: ErrorCode;
