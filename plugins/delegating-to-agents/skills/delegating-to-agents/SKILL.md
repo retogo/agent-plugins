@@ -2,9 +2,9 @@
 name: delegating-to-agents
 description: >-
   Codex CLI・Claude Code・Antigravity CLI (agy) に作業・レビュー・調査をバックグラウンドで委譲し、
-  状態確認・結果取得・実行中の追加指示 (steer)・承認の中継・キャンセル・セッション再開を共通の JSON コマンドで行う。
+  状態確認・結果取得・実行中の追加指示 (steer)・キャンセル・セッション再開を共通の JSON コマンドで行う。
   「codex にレビューさせて」「claude に裏で調べさせて」「agy に実装を任せて」「委譲したジョブの結果を見て」
-  と依頼されたときに使う。委譲先エージェントの中から呼ぶ用途（再委譲）や、Grok/Muse への委譲には使わない。
+  と依頼されたときに使う。委譲先からさらに別のエージェントに相談させる多段の委譲は、ユーザーが許可したときだけ行う。Grok/Muse への委譲には使わない。
 ---
 
 # delegating-to-agents
@@ -21,18 +21,23 @@ delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mts" 
 
 ## 手順
 
-### 1. agent と mode を決める
+### 1. agent を決める
 
-| mode              | 使う場面                                     | 保証                                                                                |
-| ----------------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `read-only`（既定） | レビュー・調査                                 | codex: sandbox `read-only` と承認 `never`。claude: Read/Glob/Grep だけ、MCP 無し       |
-| `workspace-write` | ユーザーが編集を明示的に許可した作業だけ        | Codex の workspace sandbox、Claude の default、agy の terminal sandbox。委譲先が権限の確認を求めたときだけ `approve` に中継される |
+委譲先は、各 CLI 公式の自動判定で動く。作業フォルダ内の編集や安全なコマンドは確認なしで実行され、危険と判定された操作はその場で拒否される。承認を求めて止まることはない。
 
-- workspace-write の claude と agy は、利用者の CLI 設定にある権限ルールと MCP サーバーをそのまま使う。ワークスペース内の編集や、設定で許可済みの操作は、確認なしで実行される。すべての操作が `approve` に来るとは考えない。
-- agy は read-only を強制できないため、`read-only` は起動前に `unsupported`（終了コード 2）で拒否される。agy に頼むのはユーザーが編集を許可した場合だけ。
+| agent  | 自動判定                                                                 |
+| ------ | ------------------------------------------------------------------------ |
+| codex  | `workspace-write` サンドボックス。外に出る操作は `auto_review` が審査する |
+| claude | permission mode `auto`                                                   |
+| agy    | `auto` モードと terminal sandbox。個人アカウントでだけ使える              |
+
+- claude にはサンドボックスが無く、依頼文で指示した操作は、作業フォルダの外の削除でも実行されうる。依頼文には、ユーザーが許可した操作だけを書く。
+- 編集を技術的に禁止する方法は無い。レビューや調査だけを頼むときは、「ファイルを編集しない」と依頼文に書き、終わったら `git status` で確かめる。
+- claude と agy は、利用者の CLI 設定にある権限ルールと MCP サーバーもそのまま使う。
+- auto が使えない環境では、ジョブが `failed` / `unsupported` になる。
 - ユーザーが指名した agent をそのまま使う。未導入・認証失敗・非対応でも、別の agent に置き換えない。
 - `--model` と `--effort` は、ユーザーが指定した場合だけ渡す。指定が無ければ各 CLI の既定に任せる。
-- 編集用のジョブは同じ checkout（git toplevel）で同時に1つまで。並行して編集させたいときは、別の `git worktree` を `--cwd` に渡す。
+- 同じフォルダで複数のジョブを同時に動かせる。並行して編集させるときは、変更がぶつからないよう、ジョブごとに別の `git worktree` を `--cwd` に渡す。
 
 ### 2. 依頼文をファイルに書いて start する
 
@@ -40,7 +45,7 @@ delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mts" 
 
 ```bash
 req=$(mktemp)   # ここに依頼文を書く
-delegate start --agent codex --cwd "$PWD" --prompt-file "$req" [--mode workspace-write] [--timeout-sec 1800]
+delegate start --agent codex --cwd "$PWD" --prompt-file "$req" [--timeout-sec 1800]
 # => {"ok":true,"jobId":"…","status":"starting|running","statePath":"…","eventsPath":"…","stderrPath":"…"}
 ```
 
@@ -54,11 +59,23 @@ delegate start --agent codex --cwd "$PWD" --prompt-file "$req" [--mode workspace
 delegate start --agent claude --cwd <そのセッションの作業ディレクトリ> --session <セッション ID> --prompt-file "$req"
 ```
 
-- 引き継げるのは終了済みのセッションだけ。他の画面で開いているかどうかは検出できないので、閉じてあることをユーザーに確認してから実行する。開いたままだと、同じ履歴に両方から書き込むことになる。
+- 引き継げるのは終了済みのセッションだけ。画面で開いているセッションは、claude と agy では終了コード 4 で拒否され、codex ではジョブが失敗する。そのときは、閉じてもらうようユーザーに頼む。
 - ID はユーザーに聞く。推測したり、最新のセッションで代用したりしない。
 - `--cwd` にはそのセッションを使っていたディレクトリを渡す。Claude Code は、別のディレクトリのセッションを見つけられないことがある。
 - 依頼と回答は元のセッションの履歴に追記される。
 - 2 回目以降は、できたジョブに `resume` を使う。
+
+#### 委譲先からの相談を許可する
+
+委譲先は、既定では別のエージェントに委譲できない。ユーザーが多段の相談を許可したときだけ、`--max-depth` に段数（最大 3）を渡す。
+
+```bash
+delegate start --agent claude --max-depth 2 --cwd "$PWD" --prompt-file "$req"
+```
+
+- 委譲先はこのスキルを自分で読み込むとは限らない。使ってよいことと、`delegate.mts` の絶対パスを含むコマンドを依頼文に書く。
+- 段数の上限は下の段に引き継がれ、下の段では引き上げられない。
+- 相談先も同じフォルダを編集できる。レビューだけなら、編集しないよう相談の依頼文にも書かせる。
 
 ### 3. 状態を見る
 
@@ -70,31 +87,15 @@ delegate status <jobId>   # => {"ok":true,"job":{…state.json…},"workerAlive"
 | --------------------- | ---------------------------------------- | ------------------------------------------ |
 | `starting`            | 起動中                                   | 待つ                                       |
 | `running`             | 実行中                                   | 待つ / `steer` / `cancel`                  |
-| `waiting_approval`    | 委譲先が権限を求めている                 | 手順4                                      |
 | `cancelling`          | 停止中                                   | 待つ                                       |
 | `completed`           | 完了（終端）                             | `result`                                   |
 | `failed`              | 失敗（終端）。`exitReason` を見る        | `result` で `error` を確認                 |
 | `cancelled`           | キャンセル済み（終端）                   | 必要なら `resume`                          |
-| `lost`                | worker が終端状態を書かずに消えた        | 手順7                                      |
+| `lost`                | worker が終端状態を書かずに消えた        | 手順6                                      |
 
 ポーリングは数秒〜数十秒の間隔で行う。経過は `events.jsonl`、委譲先 CLI の stderr は `stderr.log` に残る。
 
-### 4. 承認を中継する（workspace-write のみ）
-
-`job.pendingApprovals[]` に、委譲先が送ってきた要求の全文（`request`）が入っている。複数件入ることがあり、すべてに答えるまで `waiting_approval` が続く。
-
-1. `request` を読み、ユーザーがすでに許可した範囲に収まるかを判断する。
-2. 収まるなら `allow`、範囲外なら `deny`。判断できなければユーザーに質問する。自分の判断で範囲を広げない。
-
-```bash
-delegate approve <jobId> --request-id <requestId> --decision allow|deny
-```
-
-- 許可は常にその1回だけ（agy では `allow_once` / `reject_once`）。「常に許可」は選ばない。
-- read-only のジョブに来た権限要求は自動で拒否され、`events.jsonl` に `approval_auto_resolved` として残る。
-- 質問ツールなど中継できない要求は、委譲先にエラーとして返す（ジョブは止まらない）。
-
-### 5. 追加の指示を出す（steer）
+### 4. 追加の指示を出す（steer）
 
 ```bash
 more=$(mktemp)   # ここに追加の指示を書く
@@ -102,9 +103,9 @@ delegate steer <jobId> --message-file "$more"   # => {"steer":{"ack":"accepted"|
 ```
 
 - `accepted`: codex が実行中の turn に受け付けた。`queued`: claude / agy に送ったが、反映のタイミングは委譲先次第。
-- `running` のときだけ受け付ける。`starting`、`waiting_approval`、終了処理中、終端状態では拒否される（終了コード 4）。`start` 直後は `starting` のことが多いので、`running` になるのを待ってから送る。
+- `running` のときだけ受け付ける。`starting`、終了処理中、終端状態では拒否される（終了コード 4）。`start` 直後は `starting` のことが多いので、`running` になるのを待ってから送る。
 
-### 6. 結果を取る
+### 5. 結果を取る
 
 ```bash
 delegate result <jobId>
@@ -112,10 +113,11 @@ delegate result <jobId>
 ```
 
 - `finalText` は委譲先の回答テキストだけ。思考ログやツール出力は含まない。詳細は `events.jsonl` を見る。
+- 拒否された操作は、委譲先が `finalText` で報告するとは限らない。作業が足りないときは `events.jsonl` も見る。拒否された操作が必要なら、自分で代わりに実行せず、ユーザーに確認する。
 - 実行中のジョブと、`cancel` で確定する前の `lost` のジョブに使うと、終了コード 4 になる。
 - 結果はユーザーに要約して伝える。委譲先が編集した内容は自分で差分を確認し、勝手に commit・merge・deploy しない。
 
-### 7. キャンセル・lost の扱い
+### 6. キャンセル・lost の扱い
 
 ```bash
 delegate cancel <jobId>   # 終端状態になるまで待ち、最終 state を返す
@@ -126,16 +128,15 @@ delegate cancel <jobId>   # 終端状態になるまで待ち、最終 state を
 - status / result が `worker_unreachable` で終了コード 5 を返したら、socket に届かないが worker の PID は残っている。`lost` とは扱わず、ユーザーに状況を報告する。
 - `lost` のジョブに `cancel` すると、worker の PID と委譲先のプロセスグループが残っていないことを確認できた場合だけ、`lost` を記録してロックを解放する。残っていれば終了コード 5 で止まる。そのプロセスを自分で kill せず、ユーザーに状況を報告する。
 
-### 8. ジョブのセッションを再開する
+### 7. ジョブのセッションを再開する
 
 ```bash
 next=$(mktemp)   # ここに次の依頼文を書く
-delegate resume <終了済み jobId> --prompt-file "$next" [--mode workspace-write]
+delegate resume <終了済み jobId> --prompt-file "$next"
 ```
 
 - 終了済みのジョブ（completed / failed / cancelled）の `sessionId` を引き継いで、新しいジョブを作る。元のジョブの state は変更しない。
-- `--mode` の既定は `read-only`。前回が workspace-write でも、権限は暗黙に引き継がれない。agy の再開には `--mode workspace-write` が必要。
-- `--model` と `--effort` も引き継がれない。必要なら再び指定する。
+- `--model` と `--effort` は引き継がれない。必要なら再び指定する。
 - `sessionId` が無いジョブや、`lost` のジョブは再開できない（終了コード 4）。親ジョブの cwd が消えていれば終了コード 2 になる。
 - 同じセッションを同時に2つ再開することはできない（終了コード 3）。
 
@@ -144,15 +145,15 @@ delegate resume <終了済み jobId> --prompt-file "$next" [--mode workspace-wri
 | コード | 意味                                                                        |
 | ------ | --------------------------------------------------------------------------- |
 | 0      | 成功                                                                        |
-| 2      | 引数・入力の誤り、未知の job、非対応（`unsupported`）、再委譲（`nested_delegation`） |
-| 3      | ロック競合（同じ checkout の writer、同じセッションの再開）                    |
-| 4      | 状態が合わない（終端後の steer、承認待ち中の steer、実行中の result、未終了の resume） |
+| 2      | 引数・入力の誤り、未知の job、許可されていない再委譲（`nested_delegation`） |
+| 3      | ロック競合（同じセッションの同時利用）                                        |
+| 4      | 状態が合わない（終端後の steer、実行中の result、未終了の resume、開いているセッションの引き継ぎ） |
 | 5      | worker に到達できない、内部エラー                                           |
 
 ## 守ること
 
-- 委譲先の中からは、さらに委譲できない（`DELEGATING_TO_AGENTS_DEPTH` で拒否される）。
+- `--max-depth` は、ユーザーが多段の相談を許可したときだけ使う。上限を変えるために `DELEGATING_TO_AGENTS_*` の環境変数を書き換えない。
 - state と events は `${XDG_STATE_HOME:-~/.local/state}/agent-plugins/delegating-to-agents/` に残る証跡なので削除しない。`--state-dir` で場所を変えられる。
-- 権限を迂回するフラグは使わない。read-only で足りる依頼に workspace-write を使わない。
+- 権限を迂回するフラグは使わない。
 
 state の項目、各 CLI との対応、状態遷移の詳細は [references/protocol.md](references/protocol.md) と [references/state.schema.json](references/state.schema.json) を参照する。

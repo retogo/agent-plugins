@@ -1,36 +1,46 @@
-// Claude Code via `claude -p` with stream-json input/output and the stdio control protocol for permissions.
-import { DelegateError, type Adapter, type AdapterContext, type JobState, type Json, type Outcome } from '../contract.mts';
-import { onJsonLines, writeJson } from '../proc.mts';
+// Claude Code via `claude -p` with stream-json input/output.
+import { readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DelegateError, failureOutcome, type Adapter, type AdapterContext, type JobState, type Json, type Outcome } from '../contract.mts';
+import { errnoCode } from '../errors.mts';
+import { onJsonLines, pidExists, writeJson } from '../proc.mts';
 
 const STREAM_ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
-const READ_ONLY_TOOLS = 'Read,Glob,Grep';
-const READ_ONLY_ARGS = [
-  '--restricted',
-  '--strict-mcp-config',
-  '--mcp-config',
-  '{"mcpServers":{}}',
-  '--tools',
-  READ_ONLY_TOOLS,
-  '--allowedTools',
-  READ_ONLY_TOOLS,
-  '--permission-mode',
-  'dontAsk',
-];
-/** Routes permission prompts to us as control_request can_use_tool. */
-const WORKSPACE_WRITE_ARGS = ['--permission-mode', 'default', '--permission-prompt-tool', 'stdio'];
-/** Tools that need an interactive human answer, which this relay cannot provide. */
-const INTERACTIVE_TOOLS = new Set(['AskUserQuestion']);
-const DENY_MESSAGE = 'Denied by the delegating agent';
-const CANCEL_MESSAGE = 'The delegated job was cancelled';
+const AUTO_MODE = 'auto';
+/** Claude decides each permission itself; what it would still ask about is denied, as nobody is there to answer. */
+const PERMISSION_ARGS = ['--permission-mode', AUTO_MODE, '--permission-prompts', 'none'];
 
 function buildArgs(job: Readonly<JobState>): string[] {
   return [
     ...STREAM_ARGS,
-    ...(job.mode === 'read-only' ? READ_ONLY_ARGS : WORKSPACE_WRITE_ARGS),
+    ...PERMISSION_ARGS,
     ...(job.model ? ['--model', job.model] : []),
     ...(job.effort ? ['--effort', job.effort] : []),
     ...(job.resumeSessionId ? ['--resume', job.resumeSessionId] : []),
   ];
+}
+
+/** Claude Code keeps one `<pid>.json` per running session and removes it on exit. */
+export function openSessionIds(env: NodeJS.ProcessEnv): string[] {
+  const dir = join(env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'sessions');
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((file) => file.endsWith('.json'));
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return [];
+    throw err;
+  }
+  return files.flatMap((file) => {
+    let session: Json;
+    try {
+      session = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+    } catch (err) {
+      if (errnoCode(err) === 'ENOENT') return [];
+      throw err;
+    }
+    return pidExists(session.pid) ? [session.sessionId] : [];
+  });
 }
 
 export function createAdapter(ctx: AdapterContext): Adapter {
@@ -48,46 +58,10 @@ export function createAdapter(ctx: AdapterContext): Adapter {
       parent_tool_use_id: null,
       session_id: sessionId,
     });
-  const controlSuccess = (requestId: string, response: object) =>
-    writeJson(child.stdin, { type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
-  const controlError = (requestId: string, error: string) =>
-    writeJson(child.stdin, { type: 'control_response', response: { subtype: 'error', request_id: requestId, error } });
-
   function closeInput() {
     if (inputClosed) return;
     inputClosed = true;
     child.stdin.end();
-  }
-
-  function onControlRequest(msg: Json): void {
-    const { request_id: requestId, request } = msg;
-    if (request?.subtype !== 'can_use_tool') {
-      ctx.event('unsupported_request', { subtype: request?.subtype, request });
-      controlError(requestId, `unsupported control request: ${request?.subtype}`);
-      return;
-    }
-    if (inputClosed) {
-      // stdin is already closed after the result, so no answer could ever reach claude.
-      ctx.event('approval_unanswerable', { requestId, request });
-      return;
-    }
-    if (INTERACTIVE_TOOLS.has(request.tool_name)) {
-      ctx.event('unsupported_request', { subtype: request.subtype, request });
-      controlSuccess(requestId, { behavior: 'deny', message: `${request.tool_name} is not available in delegated jobs` });
-      return;
-    }
-    ctx.requestApproval({
-      requestId,
-      kind: 'can_use_tool',
-      request,
-      respond: (decision) =>
-        controlSuccess(
-          requestId,
-          decision === 'allow'
-            ? { behavior: 'allow', updatedInput: request.input }
-            : { behavior: 'deny', message: decision === 'cancel' ? CANCEL_MESSAGE : DENY_MESSAGE },
-        ),
-    });
   }
 
   onJsonLines(
@@ -96,6 +70,11 @@ export function createAdapter(ctx: AdapterContext): Adapter {
       switch (msg.type) {
         case 'system':
           if (msg.subtype === 'init') {
+            if (msg.permissionMode !== AUTO_MODE) {
+              const message = `claude started in permission mode ${msg.permissionMode}; ${AUTO_MODE} is not available here`;
+              ctx.finish(failureOutcome('unsupported', message));
+              break;
+            }
             sessionId = msg.session_id;
             ctx.setSession(sessionId);
             ctx.setTurn(null);
@@ -112,10 +91,11 @@ export function createAdapter(ctx: AdapterContext): Adapter {
           closeInput();
           break;
         case 'control_request':
-          onControlRequest(msg);
-          break;
-        case 'control_cancel_request':
-          ctx.cancelApproval(msg.request_id);
+          ctx.event('unsupported_request', { subtype: msg.request?.subtype, request: msg.request });
+          writeJson(child.stdin, {
+            type: 'control_response',
+            response: { subtype: 'error', request_id: msg.request_id, error: `unsupported control request: ${msg.request?.subtype}` },
+          });
           break;
         default:
           ctx.event(msg.type ?? 'message', msg);

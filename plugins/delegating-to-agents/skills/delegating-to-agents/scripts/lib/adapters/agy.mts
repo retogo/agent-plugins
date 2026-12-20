@@ -1,11 +1,11 @@
-// Antigravity CLI via `agy acp` (Agent Client Protocol, JSON-RPC 2.0 over stdio). workspace-write only.
+// Antigravity CLI via `agy acp` (Agent Client Protocol, JSON-RPC 2.0 over stdio).
+import { spawnSync } from 'node:child_process';
 import {
   CLIENT_NAME,
   CLIENT_VERSION,
   DelegateError,
   type Adapter,
   type AdapterContext,
-  type ApprovalAnswer,
   type Json,
   type Outcome,
 } from '../contract.mts';
@@ -13,10 +13,14 @@ import { JsonRpcPeer, METHOD_NOT_FOUND, TransportClosedError } from '../rpc.mts'
 import { onJsonLines } from '../proc.mts';
 import { errorMessage } from '../errors.mts';
 
+const AGY_LIST_TIMEOUT_MS = 15_000;
+/** `<id>  <size> <unit>  <date> <time>  active  <title>`: a running agy process holds the conversation. */
+const AGY_OPEN_ROW = /^(\S+)\s+[\d.]+ \S+\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}\s+active\s/;
 const ACP_PROTOCOL_VERSION = 1;
 const PERMISSION_METHOD = 'session/request_permission';
-/** One-shot options only: an approval never widens into allow_always/reject_always. */
-const OPTION_KIND_BY_DECISION = { allow: 'allow_once', deny: 'reject_once' };
+/** Approves edits and safe commands; whatever it still asks about is rejected. */
+const AUTO_MODE = 'auto';
+const REJECT_KIND = 'reject_once';
 
 interface PermissionOption {
   optionId: string;
@@ -35,19 +39,22 @@ interface ConfigOption {
 
 const textPrompt = (text: string) => [{ type: 'text', text }];
 
-function permissionOutcome(options: PermissionOption[] | undefined, decision: ApprovalAnswer): object {
-  if (decision === 'cancel') return { outcome: 'cancelled' };
-  const kind = OPTION_KIND_BY_DECISION[decision];
-  const option = options?.find((o) => o.kind === kind);
-  if (!option) {
-    throw new DelegateError('invalid_state', `agy offered no ${kind} option for this request; use cancel to stop the job instead`);
+function rejection(options: PermissionOption[]): object {
+  const option = options.find((o) => o.kind === REJECT_KIND);
+  return option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' };
+}
+
+/** Conversations a running agy process holds. */
+export function openSessionIds(): string[] {
+  const res = spawnSync('agy', ['conversations', 'list', '--limit', '0'], { encoding: 'utf8', timeout: AGY_LIST_TIMEOUT_MS });
+  if (res.error || res.status !== 0) {
+    throw new DelegateError('internal', `agy conversations list failed: ${res.error ? errorMessage(res.error) : res.stderr.trim()}`);
   }
-  return { outcome: 'selected', optionId: option.optionId };
+  return res.stdout.split('\n').flatMap((line) => AGY_OPEN_ROW.exec(line)?.[1] ?? []);
 }
 
 export function createAdapter(ctx: AdapterContext): Adapter {
   const { job } = ctx;
-  if (job.mode !== 'workspace-write') throw new DelegateError('unsupported', 'agy has no enforceable read-only mode');
   const child = ctx.spawn('agy', ['acp', '--sandbox']);
   let sessionId: string | null = null;
   let text = '';
@@ -97,12 +104,8 @@ export function createAdapter(ctx: AdapterContext): Adapter {
     },
     onRequest: ({ id, method, params }) => {
       if (method === PERMISSION_METHOD) {
-        ctx.requestApproval({
-          requestId: String(id),
-          kind: method,
-          request: params,
-          respond: (decision) => rpc.respond(id, { outcome: permissionOutcome(params.options, decision) }),
-        });
+        ctx.event('permission_denied', { kind: method, request: params });
+        rpc.respond(id, { outcome: rejection(params.options) });
         return;
       }
       ctx.event('unsupported_request', { method, params });
@@ -204,7 +207,7 @@ export function createAdapter(ctx: AdapterContext): Adapter {
         sessionId = session.sessionId as string;
       }
       ctx.setSession(sessionId);
-      let configOptions = session?.configOptions;
+      let configOptions = await setConfigOption(session?.configOptions, 'mode', AUTO_MODE);
       if (job.model) configOptions = await setConfigOption(configOptions, 'model', job.model);
       if (job.effort) await setConfigOption(configOptions, 'thought_level', job.effort);
       if (ctx.stopRequested()) return;

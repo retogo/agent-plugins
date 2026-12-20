@@ -82,8 +82,8 @@ export function createSandbox(extraEnv: NodeJS.ProcessEnv = {}) {
       writeFileSync(file, text);
       return file;
     },
-    start(agent: string, promptText: string, extra: string[] = []): RunResult {
-      return sandbox.run(['start', '--agent', agent, '--cwd', root, '--prompt-file', sandbox.prompt(promptText), ...extra]);
+    start(agent: string, promptText: string, extra: string[] = [], opts: RunOptions = {}): RunResult {
+      return sandbox.run(['start', '--agent', agent, '--cwd', root, '--prompt-file', sandbox.prompt(promptText), ...extra], opts);
     },
     /** Reads state.json and enforces the published schema on every read. */
     state(jobId: string, dir = stateDir): JobState {

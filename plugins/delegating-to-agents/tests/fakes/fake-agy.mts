@@ -3,6 +3,13 @@ import { log, send, onLines, delay } from './common.mts';
 import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contract.mts';
 
 const AGENT = 'agy';
+if (process.argv[2] === 'conversations') {
+  // FAKE_AGY_CONVERSATIONS: JSON array of [id, status, title].
+  const rows: [string, string, string][] = JSON.parse(process.env.FAKE_AGY_CONVERSATIONS ?? '[]');
+  console.log(`Saved conversations: ${rows.length} (total 1.0 MB)\n`);
+  for (const [id, status, title] of rows) console.log(`${id}  512.0 KB  2026-01-02 03:04  ${status.padEnd(6)}  ${title}`);
+  process.exit(0);
+}
 log(AGENT, { argv: process.argv.slice(2) });
 if (process.argv[2] !== 'acp') process.exit(64);
 
@@ -14,7 +21,6 @@ const serverWaiters = new Map<number, (msg: Json) => void>();
 /** Ids of pending session/prompt requests. */
 const activePrompts: number[] = [];
 let waitingSteer: number | null = null;
-let awaitingPermission = false;
 
 const reply = (id: number, result: object) => send({ jsonrpc: '2.0', id, result });
 const replyError = (id: number, code: number, message: string) => send({ jsonrpc: '2.0', id, error: { code, message } });
@@ -41,14 +47,16 @@ const thinkingOptions = () => {
   return [{ group: 'standard', name: 'Standard', options: levels }];
 };
 
+const modeValues = ['default', 'accept-edits', ...(process.env.FAKE_AGY_NO_AUTO === '1' ? [] : ['auto']), 'plan'];
+
 const configOptions = () => [
+  { id: 'mode', name: 'Mode', category: 'mode', currentValue: 'default', options: modeValues.map((value) => ({ value, name: value })) },
   { id: 'model', name: 'Model', category: 'model', currentValue: model, options: [{ value: 'm1', name: 'M1' }, { value: 'm2', name: 'M2' }] },
   { id: 'thinking', name: 'Thinking', category: 'thought_level', currentValue: 'low', options: thinkingOptions() },
 ];
 
 const sessionResult = () => ({
   sessionId,
-  modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] },
   configOptions: configOptions(),
 });
 
@@ -86,7 +94,6 @@ async function runPrompt(id: number, text: string): Promise<void> {
   } else if (text.includes('WAIT_STEER')) {
     waitingSteer = id;
   } else if (text.includes('APPROVAL')) {
-    awaitingPermission = true;
     const res = await serverRequest('session/request_permission', {
       sessionId,
       toolCall: { toolCallId: 'tc1', title: 'write file', kind: 'edit' },
@@ -96,7 +103,6 @@ async function runPrompt(id: number, text: string): Promise<void> {
         { optionId: 'opt-reject', name: 'Reject', kind: 'reject_once' },
       ],
     });
-    awaitingPermission = false;
     const fsRes = await serverRequest('fs/write_text_file', { sessionId, path: '/tmp/x', content: 'x' });
     chunk(`outcome: ${JSON.stringify(res.result.outcome)} fs: ${fsRes.error?.code}`);
     endPrompt(id);
@@ -131,14 +137,7 @@ onLines(AGENT, (msg) => {
       if (params.configId === 'model') model = params.value;
       reply(id, GROUPED ? { configOptions: configOptions() } : {});
       break;
-    case 'session/set_mode':
-      reply(id, {});
-      break;
     case 'session/prompt':
-      if (awaitingPermission) {
-        replyError(id, -32000, 'busy awaiting permission');
-        break;
-      }
       if (process.env.FAKE_AGY_REJECT_STEER === '1' && activePrompts.length > 0) {
         // Rejected late, so several steering prompts can be in flight at once.
         delay(STEER_LATENCY_MS).then(() => replyError(id, -32000, 'busy with another prompt'));

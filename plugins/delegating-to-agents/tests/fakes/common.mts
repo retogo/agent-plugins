@@ -8,6 +8,9 @@ export function log(agent: string, entry: object): void {
   if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ agent, pid: process.pid, ...entry })}\n`);
 }
 
+/** Delegation limits this agent was started with. */
+export const nesting = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('DELEGATING_TO_AGENTS_')));
+
 let batch: string[] | null = null;
 
 export function send(msg: object): void {

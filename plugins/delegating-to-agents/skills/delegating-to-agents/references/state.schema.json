@@ -1,21 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "delegating-to-agents/state.schema.json",
-  "title": "delegating-to-agents job state (state.json, schemaVersion 1)",
+  "title": "delegating-to-agents job state (state.json, schemaVersion 2)",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schemaVersion", "jobId", "parentJobId", "agent", "mode", "readOnlyEnforcement", "cwd", "model", "effort",
-    "timeoutSec", "resumeSessionId", "sessionId", "activeTurnId", "status", "pendingApprovals", "locks",
+    "schemaVersion", "jobId", "parentJobId", "agent", "cwd", "model", "effort",
+    "timeoutSec", "resumeSessionId", "sessionId", "activeTurnId", "status", "locks",
     "createdAt", "updatedAt", "finishedAt", "exitReason", "finalText", "error", "worker", "paths"
   ],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "const": 2 },
     "jobId": { "type": "string", "minLength": 36 },
     "parentJobId": { "type": ["string", "null"] },
     "agent": { "enum": ["codex", "claude", "agy"] },
-    "mode": { "enum": ["read-only", "workspace-write"] },
-    "readOnlyEnforcement": { "enum": ["codex-sandbox-read-only", "claude-read-tools-only", null] },
     "cwd": { "type": "string", "minLength": 1 },
     "model": { "type": ["string", "null"] },
     "effort": { "type": ["string", "null"] },
@@ -24,9 +22,8 @@
     "sessionId": { "type": ["string", "null"] },
     "activeTurnId": { "type": ["string", "null"] },
     "status": {
-      "enum": ["starting", "running", "waiting_approval", "cancelling", "completed", "failed", "cancelled", "lost"]
+      "enum": ["starting", "running", "cancelling", "completed", "failed", "cancelled", "lost"]
     },
-    "pendingApprovals": { "type": "array", "items": { "$ref": "#/$defs/pendingApproval" } },
     "locks": { "type": "array", "items": { "$ref": "#/$defs/lock" } },
     "createdAt": { "type": "string" },
     "updatedAt": { "type": "string" },
@@ -71,23 +68,11 @@
     }
   },
   "$defs": {
-    "pendingApproval": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["requestId", "kind", "request", "requestedAt"],
-      "properties": {
-        "requestId": { "type": "string" },
-        "kind": { "type": "string" },
-        "request": { "description": "Full request payload exactly as the agent sent it." },
-        "requestedAt": { "type": "string" }
-      }
-    },
     "lock": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "key", "path"],
+      "required": ["key", "path"],
       "properties": {
-        "kind": { "enum": ["writer", "session"] },
         "key": { "type": "string" },
         "path": { "type": "string" }
       }

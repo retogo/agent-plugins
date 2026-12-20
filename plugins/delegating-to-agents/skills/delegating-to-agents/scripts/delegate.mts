@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// CLI entry: start/status/result/steer/approve/cancel/resume. Always prints one JSON object on stdout.
+// CLI entry: start/status/result/steer/cancel/resume. Always prints one JSON object on stdout.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -9,14 +9,14 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import {
   AGENTS,
-  DECISIONS,
+  DEFAULT_MAX_DEPTH,
   DEFAULT_TIMEOUT_SEC,
   DEPTH_ENV,
   DelegateError,
   EXIT,
+  MAX_DEPTH_ENV,
+  MAX_DEPTH_LIMIT,
   MAX_TIMEOUT_SEC,
-  MODES,
-  READ_ONLY_ENFORCEMENT,
   RESUMABLE_STATUSES,
   STATE_SCHEMA_VERSION,
   TERMINAL_STATUSES,
@@ -26,11 +26,12 @@ import {
   type JobState,
   type Json,
   type LockRef,
-  type Mode,
 } from './lib/contract.mts';
-import { errnoCode, errorMessage } from './lib/errors.mts';
+import { errorMessage } from './lib/errors.mts';
 import { request } from './lib/ipc.mts';
-import { acquireLock, releaseLocks, writerLockKey } from './lib/locks.mts';
+import { loadAdapter } from './lib/adapters/index.mts';
+import { acquireSessionLock, releaseLocks } from './lib/locks.mts';
+import { groupAlive, pidExists } from './lib/proc.mts';
 import {
   assertJobId,
   ensurePrivateDir,
@@ -55,11 +56,13 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 type Values = Record<string, string | undefined>;
 
 interface RunOptions {
-  mode: Mode;
   prompt: string;
   model: string | null;
   effort: string | null;
   timeoutSec: number;
+  /** Nesting level of the new job's agent; 1 when the user's own agent starts it. */
+  depth: number;
+  maxDepth: number;
 }
 
 interface JobSpec extends RunOptions {
@@ -69,7 +72,7 @@ interface JobSpec extends RunOptions {
   resumeSessionId: string | null;
 }
 
-type JobCommandName = 'resume' | 'status' | 'result' | 'steer' | 'approve' | 'cancel';
+type JobCommandName = 'resume' | 'status' | 'result' | 'steer' | 'cancel';
 type CommandName = 'start' | JobCommandName;
 type Command = { name: 'start'; values: Values } | { name: JobCommandName; values: Values; jobId: string };
 type Options = Record<string, { type: 'string' }>;
@@ -78,10 +81,10 @@ const COMMON_OPTIONS: Options = { 'state-dir': { type: 'string' } };
 const RUN_OPTIONS: Options = {
   ...COMMON_OPTIONS,
   'prompt-file': { type: 'string' },
-  mode: { type: 'string' },
   model: { type: 'string' },
   effort: { type: 'string' },
   'timeout-sec': { type: 'string' },
+  'max-depth': { type: 'string' },
 };
 const COMMANDS: Record<CommandName, { options: Options; positionals: 0 | 1 }> = {
   start: {
@@ -92,20 +95,15 @@ const COMMANDS: Record<CommandName, { options: Options; positionals: 0 | 1 }> = 
   status: { options: COMMON_OPTIONS, positionals: 1 },
   result: { options: COMMON_OPTIONS, positionals: 1 },
   steer: { options: { ...COMMON_OPTIONS, 'message-file': { type: 'string' } }, positionals: 1 },
-  approve: {
-    options: { ...COMMON_OPTIONS, 'request-id': { type: 'string' }, decision: { type: 'string' } },
-    positionals: 1,
-  },
   cancel: { options: COMMON_OPTIONS, positionals: 1 },
 };
 
 const USAGE = `usage: delegate.mts <command> [options]
-  start  --agent codex|claude|agy --cwd <abs dir> --prompt-file <file> [--mode read-only|workspace-write]
-         [--session <id>] [--model <id>] [--effort <level>] [--timeout-sec <n>]
-  resume <jobId> --prompt-file <file> [--mode ...] [--model ...] [--effort ...] [--timeout-sec <n>]
+  start  --agent codex|claude|agy --cwd <abs dir> --prompt-file <file> [--session <id>]
+         [--model <id>] [--effort <level>] [--timeout-sec <n>] [--max-depth <n>]
+  resume <jobId> --prompt-file <file> [--model ...] [--effort ...] [--timeout-sec <n>] [--max-depth <n>]
   status <jobId> | result <jobId> | cancel <jobId>
   steer  <jobId> --message-file <file>
-  approve <jobId> --request-id <id> --decision allow|deny
   all commands accept --state-dir <abs dir>`;
 
 const isCommandName = (name: string | undefined): name is CommandName => name !== undefined && Object.hasOwn(COMMANDS, name);
@@ -140,10 +138,10 @@ function optionalNonEmpty(values: Values, key: string): string | null {
   return value;
 }
 
-function oneOf<T extends string>(value: string, allowed: readonly T[], flag: string): T {
-  const match = allowed.find((candidate) => candidate === value);
-  if (match === undefined) throw new DelegateError('usage', `--${flag} must be one of ${allowed.join(', ')}`);
-  return match;
+function parseAgent(raw: string): Agent {
+  const agent = AGENTS.find((candidate) => candidate === raw);
+  if (!agent) throw new DelegateError('usage', `--agent must be one of ${AGENTS.join(', ')}`);
+  return agent;
 }
 
 function readTextFile(file: string, flag: string): string {
@@ -158,11 +156,12 @@ function readTextFile(file: string, flag: string): string {
   return text;
 }
 
-function parseTimeout(raw: string | undefined): number {
-  if (raw === undefined) return DEFAULT_TIMEOUT_SEC;
+function positiveInteger(values: Values, key: string, fallback: number, max: number): number {
+  const raw = values[key];
+  if (raw === undefined) return fallback;
   const n = Number(raw);
-  if (!/^\d+$/.test(raw) || n < 1 || n > MAX_TIMEOUT_SEC) {
-    throw new DelegateError('usage', `--timeout-sec must be an integer between 1 and ${MAX_TIMEOUT_SEC}`);
+  if (!/^\d+$/.test(raw) || n < 1 || n > max) {
+    throw new DelegateError('usage', `--${key} must be an integer between 1 and ${max}`);
   }
   return n;
 }
@@ -185,29 +184,27 @@ function parseCwd(raw: string): string {
   return raw;
 }
 
-function refuseNestedDelegation(env: NodeJS.ProcessEnv): void {
-  if (env[DEPTH_ENV]) {
-    throw new DelegateError('nested_delegation', 'delegating from inside a delegated job is not allowed');
+/** Level for a new job. Inside a job the inherited limit applies, and can only be lowered. */
+function nestingOptions(values: Values, env: NodeJS.ProcessEnv): { depth: number; maxDepth: number } {
+  if (!env[DEPTH_ENV]) {
+    return { depth: 1, maxDepth: positiveInteger(values, 'max-depth', DEFAULT_MAX_DEPTH, MAX_DEPTH_LIMIT) };
   }
-}
-
-function assertModeSupported(agent: Agent, mode: Mode): void {
-  if (mode === 'read-only' && !READ_ONLY_ENFORCEMENT[agent]) {
-    throw new DelegateError(
-      'unsupported',
-      `${agent} has no enforceable read-only mode; use --mode workspace-write only if the user allows edits`,
-    );
+  const inherited = Number(env[MAX_DEPTH_ENV] ?? DEFAULT_MAX_DEPTH);
+  const depth = Number(env[DEPTH_ENV]) + 1;
+  if (depth > inherited) {
+    throw new DelegateError('nested_delegation', `this job may not delegate further (--max-depth ${inherited})`);
   }
+  return { depth, maxDepth: positiveInteger(values, 'max-depth', inherited, inherited) };
 }
 
 /** Validated run options common to start and resume. */
-function runOptions(values: Values, defaults: { mode: Mode }): RunOptions {
+function runOptions(values: Values, env: NodeJS.ProcessEnv): RunOptions {
   return {
-    mode: oneOf(values.mode ?? defaults.mode, MODES, 'mode'),
+    ...nestingOptions(values, env),
     prompt: readTextFile(required(values, 'prompt-file'), 'prompt-file'),
     model: optionalNonEmpty(values, 'model'),
     effort: optionalNonEmpty(values, 'effort'),
-    timeoutSec: parseTimeout(values['timeout-sec']),
+    timeoutSec: positiveInteger(values, 'timeout-sec', DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT_SEC),
   };
 }
 
@@ -235,15 +232,24 @@ function waitWorkerReady(worker: ChildProcess, ready: Readable): Promise<'ready'
   });
 }
 
+/** Continuing a session that is open on a screen would fork its history. */
+async function assertSessionNotOpen(agent: Agent, sessionId: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const { openSessionIds } = await loadAdapter(agent);
+  if (openSessionIds?.(env).includes(sessionId)) {
+    throw new DelegateError('invalid_state', `${agent} session ${sessionId} is open on a screen; close it before continuing it`);
+  }
+}
+
 /** Create the job directory and state, spawn the detached worker and wait until it can be controlled. */
 async function launchJob(root: string, env: NodeJS.ProcessEnv, spec: JobSpec): Promise<object> {
   ensurePrivateDir(join(root, 'jobs'));
   const jobId = randomUUID();
   const locks: LockRef[] = [];
   try {
-    if (spec.mode === 'workspace-write') locks.push(acquireLock(root, 'writer', writerLockKey(spec.cwd), jobId));
     if (spec.resumeSessionId) {
-      locks.push(acquireLock(root, 'session', `${spec.agent}:${spec.resumeSessionId}`, jobId));
+      locks.push(acquireSessionLock(root, spec.agent, spec.resumeSessionId, jobId));
+      // With the lock held, whoever has the session open is not one of our jobs.
+      await assertSessionNotOpen(spec.agent, spec.resumeSessionId, env);
     }
     return await spawnJob(root, env, spec, jobId, locks);
   } catch (err) {
@@ -269,8 +275,6 @@ async function spawnJob(
     jobId,
     parentJobId: spec.parentJobId,
     agent: spec.agent,
-    mode: spec.mode,
-    readOnlyEnforcement: spec.mode === 'read-only' ? (READ_ONLY_ENFORCEMENT[spec.agent] ?? null) : null,
     cwd: spec.cwd,
     model: spec.model,
     effort: spec.effort,
@@ -279,7 +283,6 @@ async function spawnJob(
     sessionId: null,
     activeTurnId: null,
     status: 'starting',
-    pendingApprovals: [],
     locks,
     createdAt,
     updatedAt: createdAt,
@@ -296,7 +299,7 @@ async function spawnJob(
   const worker = spawn(process.execPath, [WORKER, root, jobId], {
     detached: true,
     cwd: dir,
-    env,
+    env: { ...env, [DEPTH_ENV]: String(spec.depth), [MAX_DEPTH_ENV]: String(spec.maxDepth) },
     stdio: ['ignore', 'ignore', stderrFd, 'pipe'],
   });
   closeSync(stderrFd);
@@ -327,17 +330,14 @@ async function spawnJob(
 }
 
 async function cmdStart(root: string, values: Values, env: NodeJS.ProcessEnv): Promise<object> {
-  refuseNestedDelegation(env);
-  const agent = oneOf(required(values, 'agent'), AGENTS, 'agent');
+  const agent = parseAgent(required(values, 'agent'));
   const cwd = parseCwd(required(values, 'cwd'));
-  const opts = runOptions(values, { mode: 'read-only' });
-  assertModeSupported(agent, opts.mode);
+  const opts = runOptions(values, env);
   return launchJob(root, env, { ...opts, agent, cwd, parentJobId: null, resumeSessionId: parseSessionId(values.session) });
 }
 
 /** New job continuing a finished job's explicit session. The parent job is only read. */
 async function cmdResume(root: string, parentJobId: string, values: Values, env: NodeJS.ProcessEnv): Promise<object> {
-  refuseNestedDelegation(env);
   const parent = readState(root, parentJobId);
   if (!RESUMABLE_STATUSES.includes(parent.status)) {
     throw new DelegateError('invalid_state', `job ${parentJobId} is ${parent.status}; only finished jobs can be resumed`, {
@@ -345,8 +345,7 @@ async function cmdResume(root: string, parentJobId: string, values: Values, env:
     });
   }
   if (!parent.sessionId) throw new DelegateError('invalid_state', `job ${parentJobId} has no session id to resume`);
-  const opts = runOptions(values, { mode: 'read-only' });
-  assertModeSupported(parent.agent, opts.mode);
+  const opts = runOptions(values, env);
   return launchJob(root, env, {
     ...opts,
     agent: parent.agent,
@@ -397,7 +396,6 @@ async function cmdResult(root: string, jobId: string): Promise<object> {
     finalText: job.finalText,
     error: job.error,
     agent: job.agent,
-    mode: job.mode,
     sessionId: job.sessionId,
     parentJobId: job.parentJobId,
     eventsPath: job.paths.events,
@@ -426,15 +424,6 @@ async function control(root: string, jobId: string, body: ControlRequest): Promi
   return { jobId, ...rest };
 }
 
-function pidExists(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return errnoCode(err) === 'EPERM';
-  }
-}
-
 /**
  * The worker is unreachable. Record `lost` and release its locks only when neither the worker pid
  * nor the agent process group exists any more. Nothing is killed here: a bare pid proves no identity.
@@ -449,7 +438,7 @@ function closeLostJob(root: string, jobId: string): { job: JobState } {
       pid,
     });
   }
-  if (childPgid && pidExists(-childPgid)) {
+  if (childPgid && groupAlive(childPgid)) {
     throw new DelegateError(
       'worker_unreachable',
       `worker is gone but agent process group ${childPgid} still exists; verify and stop it manually, then cancel again`,
@@ -462,7 +451,6 @@ function closeLostJob(root: string, jobId: string): { job: JobState } {
     status: 'lost',
     exitReason: 'worker_error',
     error: { code: 'worker_lost', message: 'worker died without recording a terminal state' },
-    pendingApprovals: [],
     updatedAt: finishedAt,
     finishedAt,
   };
@@ -506,12 +494,6 @@ function runCommand(root: string, cmd: Command, env: NodeJS.ProcessEnv): Promise
       return control(root, cmd.jobId, {
         op: 'steer',
         text: readTextFile(required(cmd.values, 'message-file'), 'message-file'),
-      });
-    case 'approve':
-      return control(root, cmd.jobId, {
-        op: 'approve',
-        requestId: required(cmd.values, 'request-id'),
-        decision: oneOf(required(cmd.values, 'decision'), DECISIONS, 'decision'),
       });
     case 'cancel':
       return cmdCancel(root, cmd.jobId);

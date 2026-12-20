@@ -3,19 +3,18 @@
 import { closeSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import type { Server } from 'node:net';
 import {
-  DEPTH_ENV,
   DelegateError,
   STOP_TIMINGS_MS,
+  failureOutcome,
   type Adapter,
   type AdapterContext,
   type AgentProcess,
-  type ApprovalRequest,
   type ControlRequest,
   type ExitInfo,
-  type ExitReason,
   type JobState,
   type Outcome,
 } from './lib/contract.mts';
+import { loadAdapter } from './lib/adapters/index.mts';
 import { errorMessage } from './lib/errors.mts';
 import { serve } from './lib/ipc.mts';
 import { releaseLocks } from './lib/locks.mts';
@@ -39,7 +38,6 @@ const {
 const [root, jobId] = process.argv.slice(2);
 let state = readState(root, jobId);
 const events = new EventLog(state.paths.events);
-const approvals = new Map<string, ApprovalRequest['respond']>();
 const now = () => new Date().toISOString();
 
 let adapter: Adapter | null = null;
@@ -61,15 +59,11 @@ function setOutcome(next: Outcome): void {
   shutdown();
 }
 
-function failureOutcome(exitReason: ExitReason, message: string, details?: unknown): Outcome {
-  return { status: 'failed', exitReason, finalText: null, error: { code: exitReason, message, ...(details ? { details } : {}) } };
-}
-
 const ctx: AdapterContext = {
   job: state,
   spawn(command, args) {
     const stderrFd = openSync(state.paths.stderr, 'a', 0o600);
-    const proc = spawnAgent(command, args, { cwd: state.cwd, env: { ...process.env, [DEPTH_ENV]: '1' }, stderrFd });
+    const proc = spawnAgent(command, args, { cwd: state.cwd, env: process.env, stderrFd });
     child = proc;
     closeSync(stderrFd);
     proc.stdin.on('error', (err) => events.append('stdin_error', { message: err.message }));
@@ -105,34 +99,9 @@ const ctx: AdapterContext = {
     update({ activeTurnId: turnId, ...(state.status === 'starting' ? { status: 'running' } : {}) });
     events.append('turn_started', { turnId });
   },
-  requestApproval({ requestId, kind, request, respond }) {
-    if (state.mode === 'read-only' || stopReason || shuttingDown) {
-      const decision = state.mode === 'read-only' ? 'deny' : 'cancel';
-      respond(decision);
-      events.append('approval_auto_resolved', { requestId, kind, request, decision });
-      return;
-    }
-    approvals.set(requestId, respond);
-    update({
-      status: 'waiting_approval',
-      pendingApprovals: [...state.pendingApprovals, { requestId, kind, request, requestedAt: now() }],
-    });
-    events.append('approval_requested', { requestId, kind, request });
-  },
-  cancelApproval(requestId) {
-    if (!approvals.delete(requestId)) return;
-    removePending(requestId);
-    events.append('approval_withdrawn', { requestId });
-  },
   finish: (next) => setOutcome(next),
   stopRequested: () => Boolean(stopReason) || shuttingDown,
 };
-
-function removePending(requestId: string): void {
-  const pendingApprovals = state.pendingApprovals.filter((p) => p.requestId !== requestId);
-  const status = state.status === 'waiting_approval' && pendingApprovals.length === 0 ? 'running' : state.status;
-  update({ pendingApprovals, status });
-}
 
 function onChildExit() {
   if (!outcome && !stopReason) {
@@ -147,18 +116,9 @@ function onChildExit() {
 function stop(reason: StopReason): void {
   if (stopReason || shuttingDown) return;
   stopReason = reason;
-  update({ status: 'cancelling', pendingApprovals: [] });
+  update({ status: 'cancelling' });
   events.append('stop_requested', { reason });
-  // Cancel the turn first, so the agent never acts on a cancelled approval before it sees the cancel.
   adapter?.interrupt();
-  for (const [requestId, respond] of approvals) {
-    approvals.delete(requestId);
-    try {
-      respond('cancel');
-    } catch (err) {
-      events.append('approval_cancel_failed', { requestId, message: errorMessage(err) });
-    }
-  }
   waitUntil(() => shuttingDown || childExited, PROTOCOL_CANCEL_GRACE_MS).then(() => shutdown());
 }
 
@@ -208,7 +168,7 @@ async function shutdown() {
   const final = processGone
     ? finalOutcome()
     : failureOutcome('worker_error', 'agent process group did not exit after SIGKILL; locks are kept');
-  update({ ...final, pendingApprovals: [], finishedAt: now() });
+  update({ ...final, finishedAt: now() });
   events.append('job_finished', final);
   // A surviving agent may still write, so its locks stay until someone verifies it is gone.
   if (processGone) releaseLocks(state.locks, jobId);
@@ -228,17 +188,6 @@ async function handleControl(req: ControlRequest): Promise<object> {
       const ack = await adapter.steer(req.text);
       events.append('steer', { text: req.text, ...ack });
       return { steer: ack, status: state.status };
-    }
-    case 'approve': {
-      const respond = approvals.get(req.requestId);
-      if (!respond || stopReason || shuttingDown) {
-        throw new DelegateError('invalid_state', `no pending approval ${req.requestId}`);
-      }
-      respond(req.decision);
-      approvals.delete(req.requestId);
-      removePending(req.requestId);
-      events.append('approval_resolved', { requestId: req.requestId, decision: req.decision });
-      return { requestId: req.requestId, decision: req.decision, status: state.status };
     }
     case 'cancel':
       // A stop already under way (timeout, earlier cancel, normal finish) ends the job; the caller waits for it.
@@ -275,7 +224,7 @@ closeSync(READY_FD);
 
 setTimeout(() => stop('timeout'), state.timeoutSec * 1000);
 try {
-  const { createAdapter }: { createAdapter: (ctx: AdapterContext) => Adapter } = await import(`./lib/adapters/${state.agent}.mts`);
+  const { createAdapter } = await loadAdapter(state.agent);
   if (!ctx.stopRequested()) adapter = createAdapter(ctx);
   await adapter?.start(readFileSync(state.paths.prompt, 'utf8'));
 } catch (err) {

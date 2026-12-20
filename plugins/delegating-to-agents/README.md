@@ -1,9 +1,11 @@
 # delegating-to-agents
 
-Codex CLI・Claude Code・Antigravity CLI (agy) に作業をバックグラウンドで委譲し、状態確認・結果取得・追加指示 (steer)・承認の中継・キャンセル・セッション再開を共通の JSON コマンドで扱うスキルです。
+Codex CLI・Claude Code・Antigravity CLI (agy) に作業をバックグラウンドで委譲し、状態確認・結果取得・追加指示 (steer)・キャンセル・セッション再開を共通の JSON コマンドで扱うスキルです。
 
 - ジョブごとに detached worker が委譲先 CLI を1つ起動し、専用の Unix socket で制御します。対象は POSIX（Linux / macOS）、Node.js 24 以上で、TypeScript のままビルドせずに実行します。実行時の依存パッケージはありません。
-- 既定は `read-only` です。codex は sandbox、claude は読み取り系ツールだけに制限して強制します。agy は read-only を強制できないため、`workspace-write` だけに対応します。
+- 各 CLI 公式の自動判定（auto）で動きます。作業フォルダ内の編集や安全なコマンドは確認なしで実行し、危険と判定された操作は拒否します。承認待ちで止まることはありません。
+- 委譲先がさらに別のエージェントに相談することは、`--max-depth` で許可したときだけできます。既定では拒否します。
+- 画面で開いているセッションは引き継ぎません。履歴の分岐を防ぐためです。
 - state・イベント・stderr は `${XDG_STATE_HOME:-~/.local/state}/agent-plugins/delegating-to-agents/` に証跡として残り、自動では削除されません。
 
 ## 使い方

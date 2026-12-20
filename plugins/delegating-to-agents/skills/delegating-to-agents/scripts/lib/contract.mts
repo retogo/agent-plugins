@@ -6,19 +6,11 @@ import type { ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 
 export const AGENTS = ['codex', 'claude', 'agy'] as const;
-export const MODES = ['read-only', 'workspace-write'] as const;
-export const DECISIONS = ['allow', 'deny'] as const;
 
 /** `lost` is reported when a non-terminal job has no reachable worker. */
 export const TERMINAL_STATUSES: readonly JobStatus[] = ['completed', 'failed', 'cancelled', 'lost'];
 /** Jobs whose agent process is confirmed gone and whose session may be resumed. */
 export const RESUMABLE_STATUSES: readonly JobStatus[] = ['completed', 'failed', 'cancelled'];
-
-/** How read-only is enforced per agent; agents absent here reject read-only. */
-export const READ_ONLY_ENFORCEMENT: Readonly<Partial<Record<Agent, string>>> = Object.freeze({
-  codex: 'codex-sandbox-read-only',
-  claude: 'claude-read-tools-only',
-});
 
 export const EXIT = Object.freeze({
   OK: 0,
@@ -57,10 +49,15 @@ export const WORST_CASE_STOP_MS =
   2 * (STOP_TIMINGS_MS.sigtermGrace + STOP_TIMINGS_MS.sigkillWait) +
   STOP_TIMINGS_MS.stdoutDrain;
 
-export const STATE_SCHEMA_VERSION = 1;
+export const STATE_SCHEMA_VERSION = 2;
 export const DEFAULT_TIMEOUT_SEC = 3600;
 export const MAX_TIMEOUT_SEC = 86_400;
+/** Levels of delegation when the user did not allow more: agents started by a job may not delegate. */
+export const DEFAULT_MAX_DEPTH = 1;
+export const MAX_DEPTH_LIMIT = 3;
+/** Set for every agent a job starts: its own level, and the limit for what it may start in turn. */
 export const DEPTH_ENV = 'DELEGATING_TO_AGENTS_DEPTH';
+export const MAX_DEPTH_ENV = 'DELEGATING_TO_AGENTS_MAX_DEPTH';
 export const CLIENT_NAME = 'delegating-to-agents';
 export const CLIENT_VERSION = '0.2.0';
 
@@ -84,12 +81,9 @@ export class DelegateError extends Error {
 }
 
 export type Agent = (typeof AGENTS)[number];
-export type Mode = (typeof MODES)[number];
-export type Decision = (typeof DECISIONS)[number];
 export type JobStatus =
   | 'starting'
   | 'running'
-  | 'waiting_approval'
   | 'cancelling'
   | 'completed'
   | 'failed'
@@ -111,21 +105,7 @@ export type ErrorCode = keyof typeof EXIT_BY_ERROR_CODE;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Json = any;
 
-export interface PendingApproval {
-  /** Id to pass to `approve --request-id`. */
-  requestId: string;
-  /** Agent protocol method or subtype that asked. */
-  kind: string;
-  /** Full request payload exactly as the agent sent it. */
-  request: unknown;
-  /** ISO timestamp. */
-  requestedAt: string;
-}
-
-export type LockKind = 'writer' | 'session';
-
 export interface LockRef {
-  kind: LockKind;
   key: string;
   path: string;
 }
@@ -141,8 +121,6 @@ export interface JobState {
   jobId: string;
   parentJobId: string | null;
   agent: Agent;
-  mode: Mode;
-  readOnlyEnforcement: string | null;
   cwd: string;
   model: string | null;
   effort: string | null;
@@ -151,7 +129,6 @@ export interface JobState {
   sessionId: string | null;
   activeTurnId: string | null;
   status: JobStatus;
-  pendingApprovals: PendingApproval[];
   locks: LockRef[];
   createdAt: string;
   updatedAt: string;
@@ -171,15 +148,8 @@ export interface Outcome {
   error: JobError | null;
 }
 
-/** `cancel` withdraws the request because the job is stopping. */
-export type ApprovalAnswer = Decision | 'cancel';
-
-export interface ApprovalRequest {
-  requestId: string;
-  kind: string;
-  request: unknown;
-  /** May throw DelegateError if the decision cannot be expressed. */
-  respond: (decision: ApprovalAnswer) => void;
+export function failureOutcome(exitReason: ExitReason, message: string, details?: unknown): Outcome {
+  return { status: 'failed', exitReason, finalText: null, error: { code: exitReason, message, ...(details ? { details } : {}) } };
 }
 
 export type AgentProcess = ChildProcessByStdio<Writable, Readable, null>;
@@ -192,8 +162,6 @@ export interface AdapterContext {
   setSession: (sessionId: string) => void;
   /** Marks the job running. */
   setTurn: (turnId: string | null) => void;
-  requestApproval: (req: ApprovalRequest) => void;
-  cancelApproval: (requestId: string) => void;
   /** Protocol-level completion; the worker then stops the process. */
   finish: (outcome: Outcome) => void;
   /** True once cancel or timeout began; the prompt must not be sent after that. */
@@ -219,9 +187,14 @@ export interface Adapter {
   exitOutcome?: (exit: ExitInfo) => Outcome | null;
 }
 
+export interface AdapterModule {
+  createAdapter: (ctx: AdapterContext) => Adapter;
+  /** Sessions open on a screen, which a job must not continue; null when the agent CLI refuses that itself. */
+  openSessionIds: ((env: NodeJS.ProcessEnv) => string[]) | null;
+}
+
 /** Requests the CLI sends to a worker over the control socket. */
 export type ControlRequest =
   | { op: 'status' }
   | { op: 'steer'; text: string }
-  | { op: 'approve'; requestId: string; decision: Decision }
   | { op: 'cancel' };

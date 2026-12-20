@@ -10,7 +10,7 @@ after(() => sb.cleanup());
 
 const schema = JSON.parse(readFileSync(join(SKILL_DIR, 'references', 'state.schema.json'), 'utf8'));
 const startNoStateDir = (env: NodeJS.ProcessEnv) =>
-  sb.run(['start', '--agent', 'codex', '--cwd', sb.root, '--prompt-file', sb.prompt('SUCCESS')], { stateDir: false, env });
+  sb.start('codex', 'SUCCESS', [], { stateDir: false, env });
 
 test('T03 state lives under XDG_STATE_HOME or HOME/.local/state, socket dir is private, state matches schema', async () => {
   const xdg = join(sb.root, 'xdg');

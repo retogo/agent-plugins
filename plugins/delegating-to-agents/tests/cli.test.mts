@@ -14,13 +14,13 @@ test('T01 unknown subcommand is a usage error with JSON on stdout', () => {
   assert.equal(r.json.error.code, 'usage');
 });
 
-test('T01 start rejects unknown agent, relative cwd, missing prompt file, bad mode and timeout', () => {
+test('T01 start rejects unknown agent, relative cwd, missing prompt file, bad timeout and unknown options', () => {
   const prompt = sb.prompt('SUCCESS');
   const cases = [
     ['--agent', 'grok', '--cwd', sb.root, '--prompt-file', prompt],
     ['--agent', 'codex', '--cwd', 'relative/dir', '--prompt-file', prompt],
     ['--agent', 'codex', '--cwd', sb.root, '--prompt-file', `${sb.root}/missing.txt`],
-    ['--agent', 'codex', '--cwd', sb.root, '--prompt-file', prompt, '--mode', 'full'],
+    ['--agent', 'codex', '--cwd', sb.root, '--prompt-file', prompt, '--mode', 'read-only'],
     ['--agent', 'codex', '--cwd', sb.root, '--prompt-file', prompt, '--timeout-sec', '0'],
     ['--agent', 'codex', '--cwd', sb.root, '--prompt-file', prompt, '--timeout-sec', 'abc'],
     ['--agent', 'codex', '--cwd', sb.root, '--prompt-file', prompt, '--bogus', 'x'],
@@ -48,20 +48,4 @@ test('T01 status of unknown job id is a usage error', () => {
   assert.equal(r.code, EXIT_USAGE);
   const bad = sb.run(['status', '../etc']);
   assert.equal(bad.code, EXIT_USAGE);
-});
-
-test('T02 nested delegation is refused', () => {
-  const r = sb.run(['start', '--agent', 'codex', '--cwd', sb.root, '--prompt-file', sb.prompt('SUCCESS')], {
-    env: { DELEGATING_TO_AGENTS_DEPTH: '1' },
-  });
-  assert.equal(r.code, EXIT_USAGE);
-  assert.equal(r.json.error.code, 'nested_delegation');
-});
-
-test('T19 agy read-only is refused before any worker starts', () => {
-  const r = sb.start('agy', 'SUCCESS');
-  assert.equal(r.code, EXIT_USAGE);
-  assert.equal(r.json.error.code, 'unsupported');
-  assert.match(r.json.error.message, /read-only/);
-  assert.deepEqual(sb.fakeLog(), []);
 });

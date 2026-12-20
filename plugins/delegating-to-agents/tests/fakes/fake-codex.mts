@@ -1,9 +1,9 @@
 // Fake `codex app-server`: JSON-RPC over stdio without the jsonrpc header. Behaviour is chosen by prompt keywords.
-import { log, send, sendTogether, onLines, becomeStubborn, delay } from './common.mts';
+import { log, nesting, send, sendTogether, onLines, becomeStubborn, delay } from './common.mts';
 import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contract.mts';
 
 const AGENT = 'codex';
-log(AGENT, { argv: process.argv.slice(2) });
+log(AGENT, { argv: process.argv.slice(2), nesting });
 if (process.argv[2] !== 'app-server') {
   process.stderr.write('fake codex: expected app-server\n');
   process.exit(64);

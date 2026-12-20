@@ -5,21 +5,19 @@ import {
   DelegateError,
   type Adapter,
   type AdapterContext,
-  type ApprovalAnswer,
   type Json,
-  type Mode,
 } from '../contract.mts';
 import { JsonRpcPeer, METHOD_NOT_FOUND, RpcError } from '../rpc.mts';
 import { onJsonLines } from '../proc.mts';
 
 const APPROVAL_METHODS = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval']);
-const DECISION_TO_CODEX: Record<ApprovalAnswer, string> = { allow: 'accept', deny: 'decline', cancel: 'cancel' };
-const POLICY_BY_MODE: Record<Mode, { sandbox: string; approvalPolicy: string }> = {
-  'read-only': { sandbox: 'read-only', approvalPolicy: 'never' },
-  'workspace-write': { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
-};
+/** Codex reviews requests to leave the sandbox itself instead of asking the client. */
+const AUTO_POLICY = { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' };
 
 const textInput = (text: string) => [{ type: 'text', text }];
+
+/** Codex refuses to continue an open session itself, with its writer lock. */
+export const openSessionIds = null;
 
 export function createAdapter(ctx: AdapterContext): Adapter {
   const { job } = ctx;
@@ -52,12 +50,8 @@ export function createAdapter(ctx: AdapterContext): Adapter {
     },
     onRequest: ({ id, method, params }) => {
       if (APPROVAL_METHODS.has(method)) {
-        ctx.requestApproval({
-          requestId: String(id),
-          kind: method,
-          request: params,
-          respond: (decision) => rpc.respond(id, { decision: DECISION_TO_CODEX[decision] }),
-        });
+        ctx.event('permission_denied', { kind: method, request: params });
+        rpc.respond(id, { decision: 'decline' });
         return;
       }
       ctx.event('unsupported_request', { method, params });
@@ -88,7 +82,7 @@ export function createAdapter(ctx: AdapterContext): Adapter {
     async start(prompt) {
       await rpc.request('initialize', { clientInfo: { name: CLIENT_NAME, title: CLIENT_NAME, version: CLIENT_VERSION } });
       rpc.notify('initialized');
-      const threadParams = { cwd: job.cwd, ...POLICY_BY_MODE[job.mode], ...(job.model ? { model: job.model } : {}) };
+      const threadParams = { cwd: job.cwd, ...AUTO_POLICY, ...(job.model ? { model: job.model } : {}) };
       const thread = job.resumeSessionId
         ? await rpc.request('thread/resume', { threadId: job.resumeSessionId, ...threadParams })
         : await rpc.request('thread/start', threadParams);

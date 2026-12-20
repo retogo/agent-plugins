@@ -42,11 +42,8 @@ test('T11b cancel during a stop already in progress waits for the same stop inst
 });
 
 test('T25 dead worker is reported lost; lock is kept until cancel confirms worker and agent group are gone', async () => {
-  const { mkdirSync } = await import('node:fs');
-  const dir = `${sb.root}/lost`;
-  mkdirSync(dir);
   const startHere = (prompt = 'HANG') =>
-    sb.run(['start', '--agent', 'codex', '--cwd', dir, '--prompt-file', sb.prompt(prompt), '--mode', 'workspace-write']);
+    sb.start('codex', prompt, ['--session', 'thr-lost']);
   const { json } = startHere('STUBBORN');
   const st = await sb.waitStatus(json.jobId, 'running');
   process.kill(st.worker.pid!, 'SIGKILL');

@@ -35,14 +35,18 @@ export function writeJson(stream: Writable, msg: unknown): void {
   if (stream.writable) stream.write(`${JSON.stringify(msg)}\n`);
 }
 
-/** True while any process in the group exists. Only call with a pgid this worker created. */
-export function groupAlive(pgid: number): boolean {
+export function pidExists(pid: number): boolean {
   try {
-    process.kill(-pgid, 0);
+    process.kill(pid, 0);
     return true;
   } catch (err) {
     return errnoCode(err) === 'EPERM';
   }
+}
+
+/** True while any process in the group exists. Only call with a pgid that a job's worker created. */
+export function groupAlive(pgid: number): boolean {
+  return pidExists(-pgid);
 }
 
 /**
