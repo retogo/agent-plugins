@@ -1,169 +1,155 @@
 ---
 name: delegating-to-agents
 description: >-
-  Codex CLI・Claude Code・Antigravity CLI (agy) に作業・レビュー・調査をバックグラウンドで委譲し、
-  状態確認・結果取得・実行中の追加指示 (steer)・キャンセル・セッション再開を共通の JSON コマンドで行う。
-  「codex にレビューさせて」「claude に裏で調べさせて」「agy に実装を任せて」「委譲したジョブの結果を見て」
+  Codex CLI・Claude Code・Antigravity CLI (agy) に、作業・レビュー・調査を各 CLI の非対話実行で委譲し、
+  結果の取得・停止・セッションの再開を行う。
+  「codex にレビューさせて」「claude に裏で調べさせて」「agy に実装を任せて」「委譲した作業の続きを頼んで」
   と依頼されたときに使う。委譲先からさらに別のエージェントに相談させる多段の委譲は、ユーザーが許可したときだけ行う。Grok/Muse への委譲には使わない。
 ---
 
 # delegating-to-agents
 
-ジョブの操作は `scripts/delegate.mts` だけで行う。各 CLI を自分で起動したり、プロトコルを直接話したりしない。
+委譲先の CLI を非対話モードで直接起動する。
 
-```bash
-delegate() { node "<このスキルのディレクトリ>/scripts/delegate.mts" "$@"; }
-```
-
-- 対象は POSIX（Linux / macOS）、Node.js 24 以上（TypeScript をそのまま実行する）。実行時の依存パッケージは無い。
+- 対象は POSIX（Linux / macOS）。出力の確認に `jq` を使う。無ければ、同じ項目を `grep` などで取り出す。
 - 委譲先の CLI（`codex` / `claude` / `agy`）は、利用者の環境で導入と認証が済んでいる前提。認証情報をコピーしたり受け渡したりしない。
-- stdout には常に JSON を1つだけ出す。`ok:false` のときは `error.code` と終了コードで分岐する。
 
 ## 手順
 
-### 1. agent を決める
+### 1. 委譲先と権限を決める
 
-委譲先は、各 CLI 公式の自動判定で動く。作業フォルダ内の編集や安全なコマンドは確認なしで実行され、危険と判定された操作はその場で拒否される。承認を求めて止まることはない。
+- ユーザーが指名した委譲先をそのまま使う。未導入・認証失敗・非対応でも、別の委譲先に置き換えない。
+- 委譲先は各 CLI 公式の自動判定で動く。作業フォルダ内の編集や安全なコマンドは確認なしで実行され、危険と判定された操作は拒否される。
 
-| agent  | 自動判定                                                                 |
-| ------ | ------------------------------------------------------------------------ |
-| codex  | `workspace-write` サンドボックス。外に出る操作は `auto_review` が審査する |
-| claude | permission mode `auto`                                                   |
-| agy    | `auto` モードと terminal sandbox。個人アカウントでだけ使える              |
+| 委譲先 | 自動判定                                                                                 |
+| ------ | ---------------------------------------------------------------------------------------- |
+| codex  | `workspace-write` サンドボックス。外に出る操作は自動レビューが審査する                   |
+| claude | permission mode `auto`。サンドボックスは無く、作業フォルダの外の削除でも実行しうる       |
+| agy    | `auto` モードと terminal sandbox。シェルから通信できない。個人アカウントでだけ使える     |
 
-- claude にはサンドボックスが無く、依頼文で指示した操作は、作業フォルダの外の削除でも実行されうる。依頼文には、ユーザーが許可した操作だけを書く。
-- 編集を技術的に禁止する方法は無い。レビューや調査だけを頼むときは、「ファイルを編集しない」と依頼文に書き、ファイルの中身を前後で比べて確かめる。`git status` では、もともと変更中だったファイルへの編集を見分けられない。
-
-  ```bash
-  snapshot() { git -C "$1" rev-parse HEAD; (cd "$1" && git ls-files -coz --exclude-standard | xargs -0 shasum 2>&1); }
-  before=$(mktemp); snapshot <リポジトリのルート> > "$before"      # start の前
-  snapshot <リポジトリのルート> | diff "$before" -                  # 終了後。差分が無ければ編集されていない
-  ```
-
-  `.gitignore` の対象は比べない。利用者や他のジョブが同じフォルダを編集していれば、その変更も差分に出る。
-- claude と agy は、利用者の CLI 設定にある権限ルールと MCP サーバーもそのまま使う。
-- auto が使えない環境では、ジョブが `failed` / `unsupported` になる。
-- ユーザーが指名した agent をそのまま使う。未導入・認証失敗・非対応でも、別の agent に置き換えない。
-- `--model` と `--effort` は、ユーザーが指定した場合だけ渡す。指定が無ければ各 CLI の既定に任せる。
-- 同じフォルダで複数のジョブを同時に動かせる。並行して編集させるときは、変更がぶつからないよう、ジョブごとに別の `git worktree` を `--cwd` に渡す。
-
-### 2. 依頼文をファイルに書いて start する
-
-依頼文はシェルに展開させず、必ずファイルで渡す。ファイルは `mktemp` でジョブごとに作り、他のジョブと共有しない。`--cwd` は絶対パスで渡す。
-
-```bash
-req=$(mktemp)   # ここに依頼文を書く
-delegate start --agent codex --cwd "$PWD" --prompt-file "$req" [--timeout-sec 1800]
-# => {"ok":true,"jobId":"…","status":"starting|running","statePath":"…","eventsPath":"…","stderrPath":"…"}
-```
-
-`start` は worker の制御口が使えるようになってから返る。実行時間の上限は既定 3600 秒（最大 86400 秒）で、超えると `failed` / `timeout` になる。
-
-#### ユーザーが開いていたセッションを引き継ぐ
-
-このスキルのジョブではないセッションの続きを頼むときは、`start` に `--session <セッション ID>` を足す。
-
-```bash
-delegate start --agent claude --cwd <そのセッションの作業ディレクトリ> --session <セッション ID> --prompt-file "$req"
-```
-
-- 引き継げるのは終了済みのセッションだけ。画面で開いているセッションは、claude と agy では終了コード 4 で拒否され、codex ではジョブが失敗する。そのときは、閉じてもらうようユーザーに頼む。
-- ID は UUID の全体を渡す。セッション名は使えない（終了コード 2）。ID はユーザーに聞く。推測したり、最新のセッションで代用したりしない。
-- `--cwd` にはそのセッションを使っていたディレクトリを渡す。Claude Code は、別のディレクトリのセッションを見つけられないことがある。
-- 依頼と回答は元のセッションの履歴に追記される。
-- 2 回目以降は、できたジョブに `resume` を使う。
-
-#### 委譲先からの相談を許可する
-
-委譲先は、既定では別のエージェントに委譲できない。ユーザーが多段の相談を許可したときだけ、`--max-depth` に段数（最大 3）を渡す。
-
-```bash
-delegate start --agent claude --max-depth 2 --cwd "$PWD" --prompt-file "$req"
-```
-
-- 委譲先はこのスキルを自分で読み込むとは限らない。使ってよいことと、`delegate.mts` の絶対パスを含むコマンドを依頼文に書く。
-- 段数の上限は下の段に引き継がれ、下の段では引き上げられない。
-- ジョブを `cancel` するか、ジョブがタイムアウトすると、その委譲先が始めたジョブも止まる。委譲先が自分で終わったときは、始めたジョブは止まらない。
-- 相談先も同じフォルダを編集できる。レビューだけなら、編集しないよう相談の依頼文にも書かせる。
-
-### 3. 状態を見る
-
-```bash
-delegate status <jobId>   # => {"ok":true,"job":{…state.json…},"workerAlive":true}
-```
-
-| status                | 意味                                     | 次の行動                                   |
-| --------------------- | ---------------------------------------- | ------------------------------------------ |
-| `starting`            | 起動中                                   | 待つ                                       |
-| `running`             | 実行中                                   | 待つ / `steer` / `cancel`                  |
-| `cancelling`          | 停止中                                   | 待つ                                       |
-| `completed`           | 完了（終端）                             | `result`                                   |
-| `failed`              | 失敗（終端）。`exitReason` を見る        | `result` で `error` を確認                 |
-| `cancelled`           | キャンセル済み（終端）                   | 必要なら `resume`                          |
-| `lost`                | worker が終端状態を書かずに消えた        | 手順6                                      |
-
-ポーリングは数秒〜数十秒の間隔で行う。経過は `events.jsonl`、委譲先 CLI の stderr は `stderr.log` に残る。
-
-### 4. 追加の指示を出す（steer）
-
-```bash
-more=$(mktemp)   # ここに追加の指示を書く
-delegate steer <jobId> --message-file "$more"   # => {"steer":{"ack":"accepted"|"queued", …}}
-```
-
-- `accepted`: codex が実行中の turn に受け付けた。`queued`: claude / agy に送ったが、反映のタイミングは委譲先次第。
-- `running` のときだけ受け付ける。`starting`、終了処理中、終端状態では拒否される（終了コード 4）。`start` 直後は `starting` のことが多いので、`running` になるのを待ってから送る。
-
-### 5. 結果を取る
-
-```bash
-delegate result <jobId>
-# => {"status":"completed","exitReason":"completed","finalText":"…","sessionId":"…","error":null,…}
-```
-
-- `finalText` は委譲先の回答テキストだけ。思考ログやツール出力は含まない。詳細は `events.jsonl` を見る。
-- 拒否された操作は、委譲先が `finalText` で報告するとは限らない。作業が足りないときは `events.jsonl` も見る。拒否された操作が必要なら、自分で代わりに実行せず、ユーザーに確認する。
-- 実行中のジョブと、`cancel` で確定する前の `lost` のジョブに使うと、終了コード 4 になる。
-- 結果はユーザーに要約して伝える。委譲先が編集した内容は自分で差分を確認し、勝手に commit・merge・deploy しない。
-
-### 6. キャンセル・lost の扱い
-
-```bash
-delegate cancel <jobId>   # 終端状態になるまで待ち、最終 state を返す
-```
-
-- 停止はプロトコルでの中断 → stdin を閉じる → プロセスグループへの SIGTERM → SIGKILL の順。子プロセスの終了を確認してから終端状態にする。
-- タイムアウトなどで停止が始まっているジョブに `cancel` しても、同じ停止の完了を待って最終 state を返す。待ち時間内に終端にならなければ、終了コード 5 を返す。
-- status / result が `worker_unreachable` で終了コード 5 を返したら、socket に届かないが worker の PID は残っている。`lost` とは扱わず、ユーザーに状況を報告する。
-- 委譲先が始めたジョブを止められなかったときは、`failed` になり、`error.message` に残った jobId が入る。ユーザーに報告する。
-- `lost` のジョブに `cancel` すると、worker の PID と委譲先のプロセスグループが残っていないことを確認できた場合だけ、`lost` を記録してロックを解放する。残っていれば終了コード 5 で止まる。そのプロセスを自分で kill せず、ユーザーに状況を報告する。
-
-### 7. ジョブのセッションを再開する
-
-```bash
-next=$(mktemp)   # ここに次の依頼文を書く
-delegate resume <終了済み jobId> --prompt-file "$next"
-```
-
-- 終了済みのジョブ（completed / failed / cancelled）の `sessionId` を引き継いで、新しいジョブを作る。元のジョブの state は変更しない。
-- `--model` と `--effort` は引き継がれない。必要なら再び指定する。
-- `sessionId` が無いジョブや、`lost` のジョブは再開できない（終了コード 4）。親ジョブの cwd が消えていれば終了コード 2 になる。
-- 同じセッションを同時に2つ再開することはできない（終了コード 3）。
-
-## 終了コード
-
-| コード | 意味                                                                        |
-| ------ | --------------------------------------------------------------------------- |
-| 0      | 成功                                                                        |
-| 2      | 引数・入力の誤り、未知の job、許可されていない再委譲（`nested_delegation`） |
-| 3      | ロック競合（同じセッションの同時利用）                                        |
-| 4      | 状態が合わない（終端後の steer、実行中の result、未終了の resume、開いているセッションの引き継ぎ） |
-| 5      | worker に到達できない、内部エラー                                           |
-
-## 守ること
-
-- `--max-depth` は、ユーザーが多段の相談を許可したときだけ使う。上限を変えるために `DELEGATING_TO_AGENTS_*` の環境変数を書き換えない。
-- state と events は `${XDG_STATE_HOME:-~/.local/state}/agent-plugins/delegating-to-agents/` に残る証跡なので削除しない。`--state-dir` で場所を変えられる。
 - 権限を迂回するフラグは使わない。
+- claude と agy は、利用者の CLI 設定にある権限ルールと MCP サーバーもそのまま使う。
 
-state の項目、各 CLI との対応、状態遷移の詳細は [references/protocol.md](references/protocol.md) と [references/state.schema.json](references/state.schema.json) を参照する。
+### 2. 依頼文を書く
+
+ジョブごとに専用のディレクトリを作り、依頼文をファイルに書く。依頼文をコマンドラインに直接書くと、シェルに展開されることがある。
+
+```bash
+mktemp -d   # 表示されたパスを、以下の <job> に使う。依頼文は <job>/prompt.txt に書く
+```
+
+依頼文には次を含める。
+
+- 目的、対象のファイル、完了条件、報告してほしい内容。委譲先はこの会話を知らない。
+- 依頼する操作。ユーザーが許可したものだけを書く。
+- 「他のエージェントに委譲しない」。多段の相談をユーザーが許可したときだけ、相談してよい相手と回数を代わりに書き、相談先にはそれ以上委譲させない。
+- レビューや調査だけなら「ファイルを編集しない」。
+
+この手順の権限では編集を禁止できない。レビューや調査だけなら、起動の前にファイルの状態を記録し、手順 4 で比べる。`git status` では、もともと変更中だったファイルへの編集を見分けられない。
+
+```bash
+cat > <job>/snapshot.sh <<'EOF'
+cd <リポジトリのルート> && git rev-parse HEAD && git ls-files -coz --exclude-standard | xargs -0 shasum 2>&1
+EOF
+sh <job>/snapshot.sh > <job>/before.txt
+```
+
+### 3. 起動する
+
+作業フォルダに `cd` し、呼び出し元のバックグラウンド実行機能で起動する。末尾に `&` は付けない。呼び出し元が終了の検知や停止をできなくなるため。バックグラウンド実行が無ければ、フォアグラウンドで終わるまで待つ。
+
+**codex**
+
+```bash
+cd <作業フォルダ> && codex exec --approve-for-me --json -o <job>/final.txt - \
+  < <job>/prompt.txt > <job>/out.jsonl 2> <job>/stderr.log
+```
+
+Git リポジトリの外では `--skip-git-repo-check` を足す。
+
+**claude**
+
+```bash
+cd <作業フォルダ> && claude -p --permission-mode auto --permission-prompts none \
+  --output-format stream-json --verbose \
+  < <job>/prompt.txt > <job>/out.jsonl 2> <job>/stderr.log
+```
+
+**agy**
+
+```bash
+cd <作業フォルダ> && agy --mode auto --sandbox --output-format json -p "$(cat <job>/prompt.txt)" \
+  < /dev/null > <job>/out.json 2> <job>/stderr.log
+```
+
+モデルと effort は、ユーザーが指定した場合だけ渡す。モデルは `--model <model>`、effort は `--effort <effort>` で、codex の effort だけは `-c model_reasoning_effort="<effort>"` を使う。
+
+`auto` が使えないと、CLI は別のモードで続行することがある。起動したら1回確かめ、`auto` でなければ止めてユーザーに報告する。codex では確認しなくてよい。
+
+```bash
+# claude: auto と表示される
+for i in $(seq 30); do grep -q '"subtype":"init"' <job>/out.jsonl && break; sleep 1; done
+jq -r 'select(.subtype=="init").permissionMode' <job>/out.jsonl
+# agy: 有効なモードは出力されない。警告が出ていないことだけを確かめる
+sleep 5; grep -e '--mode' <job>/stderr.log
+```
+
+同じフォルダで複数のジョブを動かせる。並行して編集させるときは、変更がぶつからないよう、ジョブごとに別の `git worktree` で起動する。
+
+### 4. 結果を取る
+
+ログは大きくなるので、全体を読まずに必要な項目だけを取り出す。
+
+```bash
+# codex: 回答は final.txt
+jq -c 'select(.type=="thread.started" or .type=="turn.completed" or .item.status=="failed")' <job>/out.jsonl; cat <job>/final.txt
+# claude
+jq -c 'select(.type=="result") | {is_error, result, permission_denials, session_id}' <job>/out.jsonl
+# agy
+jq -c '{status, response, conversation_id, error}' <job>/out.json
+```
+
+終了コードが 0 でも、出力の成否を必ず確かめる。
+
+| 委譲先 | 成功の条件                                     | セッション ID     | 拒否された操作                             |
+| ------ | ---------------------------------------------- | ----------------- | ------------------------------------------ |
+| codex  | 終了コード 0 で、`turn.completed` の行がある   | `thread_id`       | `status` が `failed` の項目に含まれうる    |
+| claude | 終了コード 0 で、`is_error` が `false`         | `session_id`      | `permission_denials`                       |
+| agy    | 終了コード 0 で、`status` が `SUCCESS`         | `conversation_id` | 出力に項目が無い。`response` の報告で見る |
+
+- 失敗したら、`stderr.log` と出力の末尾を `tail -c 4000` で見て、ユーザーに報告する。
+- 拒否された操作が必要なら、自分で代わりに実行せず、ユーザーに確認する。
+- 結果はユーザーに要約して伝える。委譲先が編集した内容は自分で差分を確認し、勝手に commit・merge・deploy しない。
+- 続きを頼めるように、セッション ID と作業フォルダを控えておく。
+
+レビューや調査だけを頼んだときは、起動前の記録と比べる。差分が無ければ編集されていない。
+
+```bash
+sh <job>/snapshot.sh | diff <job>/before.txt -
+```
+
+`.gitignore` の対象は比べない。利用者や他のジョブが同じフォルダを編集していれば、その変更も差分に出る。
+
+### 5. 止める
+
+呼び出し元の機能で、起動したバックグラウンドタスクを止める。実行時間の上限が必要なときも、呼び出し元の機能を使う。自分が起動したもの以外のプロセスは止めない。
+
+止めた時点までの編集は残るので、差分を確認してユーザーに伝える。
+
+### 6. 続きを頼む
+
+新しい `<job>` を作り、次の依頼文を書いて、同じ作業フォルダで起動する。次の部分だけを変え、権限、モデル、effort、出力先の指定はすべて付け直す。
+
+| 委譲先 | 変更点                                                |
+| ------ | ----------------------------------------------------- |
+| codex  | 末尾の `-` を `resume <セッション ID> -` に替える     |
+| claude | `--resume <セッション ID>` を足す                     |
+| agy    | `--conversation <セッション ID>` を足す               |
+
+- codex のオプションは `resume` より前に置く。`--approve-for-me` は `resume` の後では使えない。
+- 実行中のジョブに指示を追加することはできない。止めてから、追加の指示を書いて続きを頼む。
+- ユーザーが画面で使っていたセッションも、同じ方法で引き継げる。先に、そのセッションを閉じたかユーザーに確認する。
+- 同じセッションを同時に2か所で使わない。codex は拒否するが、claude と agy は両方が動き、履歴が混ざるおそれがある。
+- セッション ID は全体を渡す。分からなければユーザーに聞き、推測したり、最新のセッションで代用したりしない。
+
+実機で確認した範囲と制限の効き方は [references/verification.md](references/verification.md) にある。
