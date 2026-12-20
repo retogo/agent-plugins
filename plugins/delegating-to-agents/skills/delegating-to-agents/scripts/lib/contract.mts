@@ -64,7 +64,7 @@ export const STATE_DIR_ENV = 'DELEGATING_TO_AGENTS_STATE_DIR';
 /** Job ids, and the session ids of every supported agent. */
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const CLIENT_NAME = 'delegating-to-agents';
-export const CLIENT_VERSION = '0.3.0';
+export const CLIENT_VERSION = '0.3.1';
 
 export class DelegateError extends Error {
   readonly code: ErrorCode;
