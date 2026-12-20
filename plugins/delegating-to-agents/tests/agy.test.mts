@@ -13,7 +13,7 @@ test('T18 agy success: ACP session switched to auto mode before the prompt, thou
   const done = await sb.waitTerminal(started.json.jobId);
   assert.equal(done.status, 'completed', JSON.stringify(done.error));
   assert.equal(done.finalText, 'done: SUCCESS hello');
-  assert.equal(done.sessionId, 'agy-sess-1');
+  assert.equal(done.sessionId, '00000000-0000-4000-8000-000000000010');
 
   assert.deepEqual(sb.fakeLog().filter(e => e.agent === 'agy' && e.argv).at(-1).argv, ['acp', '--sandbox']);
   const sent = agyInputs();
@@ -22,9 +22,9 @@ test('T18 agy success: ACP session switched to auto mode before the prompt, thou
   const newSession = sent.find((m) => m.method === 'session/new');
   assert.deepEqual(newSession.params, { cwd: sb.root, mcpServers: [] });
   const prompt = sent.find((m) => m.method === 'session/prompt');
-  assert.deepEqual(prompt.params, { sessionId: 'agy-sess-1', prompt: [{ type: 'text', text: 'SUCCESS hello' }] });
+  assert.deepEqual(prompt.params, { sessionId: '00000000-0000-4000-8000-000000000010', prompt: [{ type: 'text', text: 'SUCCESS hello' }] });
   const configs = sent.filter((m) => m.method === 'session/set_config_option');
-  assert.deepEqual(configs.map((m) => m.params), [{ sessionId: 'agy-sess-1', configId: 'mode', value: 'auto' }]);
+  assert.deepEqual(configs.map((m) => m.params), [{ sessionId: '00000000-0000-4000-8000-000000000010', configId: 'mode', value: 'auto' }]);
   assert.ok(sent.indexOf(configs[0]) < sent.indexOf(prompt));
 });
 
@@ -113,7 +113,7 @@ test('T22a agy cancel sends session/cancel and the prompt ends cancelled', async
   const cancel = sb.run(['cancel', json.jobId]);
   assert.equal(cancel.json.job.status, 'cancelled', cancel.stdout);
   const cancelMsg = agyInputs().find((m) => m.method === 'session/cancel');
-  assert.deepEqual(cancelMsg.params, { sessionId: 'agy-sess-1' });
+  assert.deepEqual(cancelMsg.params, { sessionId: '00000000-0000-4000-8000-000000000010' });
   assert.equal(cancelMsg.id, undefined);
   assert.ok(sb.events(json.jobId).some((e) => e.type === 'prompt_completed' && e.payload.stopReason === 'cancelled'));
   assert.equal(sb.events(json.jobId).some((e) => e.type === 'signal'), false, 'protocol cancel should suffice');
@@ -130,16 +130,16 @@ test('T22b agy resume loads the explicit session, ignores replay, and sets model
   const done = await sb.waitTerminal(resumed.json.jobId);
   assert.equal(done.status, 'completed', JSON.stringify(done.error));
   assert.equal(done.finalText, 'done: SUCCESS two', 'replayed history must not leak into the result');
-  assert.equal(done.sessionId, 'agy-sess-1');
+  assert.equal(done.sessionId, '00000000-0000-4000-8000-000000000010');
 
   const sent = agyInputs();
   const load = sent.find((m) => m.method === 'session/load');
-  assert.deepEqual(load.params, { sessionId: 'agy-sess-1', cwd: sb.root, mcpServers: [] });
+  assert.deepEqual(load.params, { sessionId: '00000000-0000-4000-8000-000000000010', cwd: sb.root, mcpServers: [] });
   const configs = sent.slice(sent.indexOf(load)).filter((m) => m.method === 'session/set_config_option').map((m) => m.params);
   assert.deepEqual(configs, [
-    { sessionId: 'agy-sess-1', configId: 'mode', value: 'auto' },
-    { sessionId: 'agy-sess-1', configId: 'model', value: 'm2' },
-    { sessionId: 'agy-sess-1', configId: 'thinking', value: 'high' },
+    { sessionId: '00000000-0000-4000-8000-000000000010', configId: 'mode', value: 'auto' },
+    { sessionId: '00000000-0000-4000-8000-000000000010', configId: 'model', value: 'm2' },
+    { sessionId: '00000000-0000-4000-8000-000000000010', configId: 'thinking', value: 'high' },
   ]);
 
   const badModel = sb.start('agy', 'SUCCESS', ['--model', 'nope']);
@@ -150,14 +150,14 @@ test('T22b agy resume loads the explicit session, ignores replay, and sets model
 });
 
 test('T35 agy start --session loads the given session and leaves its replayed history out of the result', async () => {
-  const { json, code, stdout } = sb.start('agy', 'SUCCESS adopted', ['--session', 'agy-user']);
+  const { json, code, stdout } = sb.start('agy', 'SUCCESS adopted', ['--session', '00000000-0000-4000-8000-000000000011']);
   assert.equal(code, 0, stdout);
   const done = await sb.waitTerminal(json.jobId);
   assert.equal(done.status, 'completed', JSON.stringify(done.error));
-  assert.equal(done.sessionId, 'agy-user');
+  assert.equal(done.sessionId, '00000000-0000-4000-8000-000000000011');
   assert.equal(done.finalText, 'done: SUCCESS adopted');
   const load = agyInputs().filter((m) => m.method === 'session/load').at(-1);
-  assert.deepEqual(load.params, { sessionId: 'agy-user', cwd: sb.root, mcpServers: [] });
+  assert.deepEqual(load.params, { sessionId: '00000000-0000-4000-8000-000000000011', cwd: sb.root, mcpServers: [] });
 });
 
 test('T22d agy effort is checked against the grouped options agy returns after the model change', async () => {

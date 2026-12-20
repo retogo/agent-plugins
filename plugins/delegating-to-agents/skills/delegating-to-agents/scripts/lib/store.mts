@@ -1,8 +1,8 @@
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { DelegateError, type JobState } from './contract.mts';
+import { DelegateError, STATE_DIR_ENV, TERMINAL_STATUSES, UUID_PATTERN, type JobState } from './contract.mts';
 import { errnoCode } from './errors.mts';
 
 const STATE_SUBDIR = join('agent-plugins', 'delegating-to-agents');
@@ -10,13 +10,14 @@ const PRIVATE_DIR_MODE = 0o700;
 /** Linux sun_path is 108 bytes and macOS 104; keep a margin. */
 const MAX_SOCKET_PATH_BYTES = 100;
 const SOCKET_NAME_CHARS = 16;
-const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function resolveStateRoot(stateDirOption: string | undefined, env: NodeJS.ProcessEnv): string {
   if (stateDirOption !== undefined) {
     if (!isAbsolute(stateDirOption)) throw new DelegateError('usage', '--state-dir must be an absolute path');
     return stateDirOption;
   }
+  const inherited = env[STATE_DIR_ENV];
+  if (inherited) return inherited;
   const xdg = env.XDG_STATE_HOME;
   const base = xdg && isAbsolute(xdg) ? xdg : join(env.HOME || homedir(), '.local', 'state');
   return join(base, STATE_SUBDIR);
@@ -35,7 +36,7 @@ export function ensurePrivateDir(dir: string): string {
 }
 
 export function assertJobId(jobId: string): string {
-  if (!JOB_ID_RE.test(jobId)) {
+  if (!UUID_PATTERN.test(jobId)) {
     throw new DelegateError('usage', `invalid job id: ${jobId}`);
   }
   return jobId;
@@ -53,6 +54,22 @@ export function readState(root: string, jobId: string): JobState {
     throw err;
   }
   return JSON.parse(text);
+}
+
+/** Unfinished jobs started by the agent of this job. */
+export function unfinishedJobsStartedBy(root: string, jobId: string): string[] {
+  return readdirSync(join(root, 'jobs')).filter((id) => {
+    if (!UUID_PATTERN.test(id)) return false;
+    let state: JobState;
+    try {
+      state = readState(root, id);
+    } catch (err) {
+      // Its directory was just created; no worker runs before its state is written.
+      if (err instanceof DelegateError && err.code === 'not_found') return false;
+      throw err;
+    }
+    return state.delegatedBy === jobId && !TERMINAL_STATUSES.includes(state.status);
+  });
 }
 
 /** Atomically replace state.json via rename. */

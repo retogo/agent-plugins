@@ -14,12 +14,15 @@ import {
   DEPTH_ENV,
   DelegateError,
   EXIT,
+  JOB_ENV,
   MAX_DEPTH_ENV,
   MAX_DEPTH_LIMIT,
   MAX_TIMEOUT_SEC,
   RESUMABLE_STATUSES,
+  STATE_DIR_ENV,
   STATE_SCHEMA_VERSION,
   TERMINAL_STATUSES,
+  UUID_PATTERN,
   WORST_CASE_STOP_MS,
   type Agent,
   type ControlRequest,
@@ -46,12 +49,11 @@ import {
 const WORKER = join(dirname(fileURLToPath(import.meta.url)), 'worker.mts');
 const READY_FD = 3;
 const WORKER_READY_TIMEOUT_MS = 10_000;
-/** Slack for the worker to write its terminal state after the slowest possible stop. */
+/** Slack for the workers to write their terminal states after the slowest possible stop. */
 const CANCEL_WAIT_MARGIN_MS = 2000;
-const CANCEL_WAIT_MS = WORST_CASE_STOP_MS + CANCEL_WAIT_MARGIN_MS;
+/** A job is only finished once the jobs its agent started are, one level after another. */
+const CANCEL_WAIT_MS = MAX_DEPTH_LIMIT * WORST_CASE_STOP_MS + CANCEL_WAIT_MARGIN_MS;
 const POLL_MS = 100;
-/** The id becomes an argument of the agent CLI, so it must never look like an option. */
-const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 type Values = Record<string, string | undefined>;
 
@@ -166,9 +168,10 @@ function positiveInteger(values: Values, key: string, fallback: number, max: num
   return n;
 }
 
+/** Only full ids: `claude --resume` also takes names, which the open-session check and the lock cannot match. */
 function parseSessionId(raw: string | undefined): string | null {
   if (raw === undefined) return null;
-  if (!SESSION_ID_PATTERN.test(raw)) throw new DelegateError('usage', '--session must be a session id');
+  if (!UUID_PATTERN.test(raw)) throw new DelegateError('usage', '--session must be a full session id (UUID)');
   return raw;
 }
 
@@ -232,12 +235,9 @@ function waitWorkerReady(worker: ChildProcess, ready: Readable): Promise<'ready'
   });
 }
 
-/** Continuing a session that is open on a screen would fork its history. */
-async function assertSessionNotOpen(agent: Agent, sessionId: string, env: NodeJS.ProcessEnv): Promise<void> {
+async function isSessionOpen(agent: Agent, sessionId: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   const { openSessionIds } = await loadAdapter(agent);
-  if (openSessionIds?.(env).includes(sessionId)) {
-    throw new DelegateError('invalid_state', `${agent} session ${sessionId} is open on a screen; close it before continuing it`);
-  }
+  return openSessionIds !== null && (await openSessionIds(env)).includes(sessionId);
 }
 
 /** Create the job directory and state, spawn the detached worker and wait until it can be controlled. */
@@ -247,9 +247,16 @@ async function launchJob(root: string, env: NodeJS.ProcessEnv, spec: JobSpec): P
   const locks: LockRef[] = [];
   try {
     if (spec.resumeSessionId) {
+      // Looked up first: it can take seconds, and a lock taken before would stay behind if we were killed meanwhile.
+      const open = await isSessionOpen(spec.agent, spec.resumeSessionId, env);
       locks.push(acquireSessionLock(root, spec.agent, spec.resumeSessionId, jobId));
-      // With the lock held, whoever has the session open is not one of our jobs.
-      await assertSessionNotOpen(spec.agent, spec.resumeSessionId, env);
+      // None of our jobs held the lock, so it is open on a screen, and continuing it would fork its history.
+      if (open) {
+        throw new DelegateError(
+          'invalid_state',
+          `${spec.agent} session ${spec.resumeSessionId} is open on a screen; close it before continuing it`,
+        );
+      }
     }
     return await spawnJob(root, env, spec, jobId, locks);
   } catch (err) {
@@ -274,6 +281,7 @@ async function spawnJob(
     schemaVersion: STATE_SCHEMA_VERSION,
     jobId,
     parentJobId: spec.parentJobId,
+    delegatedBy: env[JOB_ENV] ?? null,
     agent: spec.agent,
     cwd: spec.cwd,
     model: spec.model,
@@ -299,7 +307,13 @@ async function spawnJob(
   const worker = spawn(process.execPath, [WORKER, root, jobId], {
     detached: true,
     cwd: dir,
-    env: { ...env, [DEPTH_ENV]: String(spec.depth), [MAX_DEPTH_ENV]: String(spec.maxDepth) },
+    env: {
+      ...env,
+      [DEPTH_ENV]: String(spec.depth),
+      [MAX_DEPTH_ENV]: String(spec.maxDepth),
+      [JOB_ENV]: jobId,
+      [STATE_DIR_ENV]: root,
+    },
     stdio: ['ignore', 'ignore', stderrFd, 'pipe'],
   });
   closeSync(stderrFd);

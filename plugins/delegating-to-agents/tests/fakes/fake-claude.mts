@@ -5,7 +5,8 @@ const AGENT = 'claude';
 const argv = process.argv.slice(2);
 log(AGENT, { argv });
 const resumeIdx = argv.indexOf('--resume');
-const sessionId = resumeIdx >= 0 ? argv[resumeIdx + 1] : 'sess-new';
+const sessionId = resumeIdx >= 0 ? argv[resumeIdx + 1] : '00000000-0000-4000-8000-000000000005';
+const mode = process.env.FAKE_CLAUDE_MODE ?? 'auto';
 let initialized = false;
 let waitingSteer = false;
 let hanging = false;
@@ -37,6 +38,13 @@ function handlePrompt(text: string): void {
 }
 
 onLines(AGENT, (msg) => {
+  if (msg.type === 'control_request' && msg.request.subtype === 'set_permission_mode') {
+    const response = mode === msg.request.mode
+      ? { subtype: 'success', request_id: msg.request_id, response: { mode } }
+      : { subtype: 'error', request_id: msg.request_id, error: `Cannot set permission mode to ${msg.request.mode}` };
+    send({ type: 'control_response', response });
+    return;
+  }
   if (msg.type === 'control_response') {
     result('hook answered');
     return;
@@ -51,7 +59,7 @@ onLines(AGENT, (msg) => {
   if (msg.type !== 'user') return;
   if (!initialized) {
     initialized = true;
-    send({ type: 'system', subtype: 'init', session_id: sessionId, permissionMode: process.env.FAKE_CLAUDE_MODE ?? 'auto', model: 'fake' });
+    send({ type: 'system', subtype: 'init', session_id: sessionId, permissionMode: mode, model: 'fake' });
   }
   const text = msg.message.content;
   if (waitingSteer) {

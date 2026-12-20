@@ -35,7 +35,7 @@ test('T01 start rejects unknown agent, relative cwd, missing prompt file, bad ti
 });
 
 test('T33 start rejects a --session that is not a plain session id before any worker starts', () => {
-  for (const session of ['', ' ', '-c', '--dangerously-skip-permissions', '../etc', 'two words']) {
+  for (const session of ['', ' ', '-c', '--dangerously-skip-permissions', '../etc', 'two words', 'refactor-auth']) {
     const r = sb.start('claude', 'SUCCESS', [`--session=${session}`]);
     assert.equal(r.code, EXIT_USAGE, `expected usage error for ${JSON.stringify(session)}: ${r.stdout}`);
     assert.match(r.json.error.message, /--session/);

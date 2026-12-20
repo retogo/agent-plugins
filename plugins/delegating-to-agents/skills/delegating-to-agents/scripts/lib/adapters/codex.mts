@@ -14,6 +14,12 @@ const APPROVAL_METHODS = new Set(['item/commandExecution/requestApproval', 'item
 /** Codex reviews requests to leave the sandbox itself instead of asking the client. */
 const AUTO_POLICY = { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' };
 
+/** What codex must report back; an account or managed config can override the request. */
+const isAutoPolicy = (thread: Json): boolean =>
+  thread.sandbox?.type === 'workspaceWrite' &&
+  thread.approvalPolicy === AUTO_POLICY.approvalPolicy &&
+  thread.approvalsReviewer === AUTO_POLICY.approvalsReviewer;
+
 const textInput = (text: string) => [{ type: 'text', text }];
 
 /** Codex refuses to continue an open session itself, with its writer lock. */
@@ -86,6 +92,13 @@ export function createAdapter(ctx: AdapterContext): Adapter {
       const thread = job.resumeSessionId
         ? await rpc.request('thread/resume', { threadId: job.resumeSessionId, ...threadParams })
         : await rpc.request('thread/start', threadParams);
+      if (!isAutoPolicy(thread)) {
+        const { sandbox, approvalPolicy, approvalsReviewer } = thread;
+        throw new DelegateError(
+          'unsupported',
+          `codex did not apply ${JSON.stringify(AUTO_POLICY)}: ${JSON.stringify({ sandbox, approvalPolicy, approvalsReviewer })}`,
+        );
+      }
       const sessionId: string = thread.thread.id;
       threadId = sessionId;
       ctx.setSession(sessionId);

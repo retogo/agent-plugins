@@ -49,7 +49,7 @@ export const WORST_CASE_STOP_MS =
   2 * (STOP_TIMINGS_MS.sigtermGrace + STOP_TIMINGS_MS.sigkillWait) +
   STOP_TIMINGS_MS.stdoutDrain;
 
-export const STATE_SCHEMA_VERSION = 2;
+export const STATE_SCHEMA_VERSION = 3;
 export const DEFAULT_TIMEOUT_SEC = 3600;
 export const MAX_TIMEOUT_SEC = 86_400;
 /** Levels of delegation when the user did not allow more: agents started by a job may not delegate. */
@@ -58,6 +58,11 @@ export const MAX_DEPTH_LIMIT = 3;
 /** Set for every agent a job starts: its own level, and the limit for what it may start in turn. */
 export const DEPTH_ENV = 'DELEGATING_TO_AGENTS_DEPTH';
 export const MAX_DEPTH_ENV = 'DELEGATING_TO_AGENTS_MAX_DEPTH';
+/** The job an agent belongs to and the state directory it is recorded in, so that jobs it starts can be found again. */
+export const JOB_ENV = 'DELEGATING_TO_AGENTS_JOB';
+export const STATE_DIR_ENV = 'DELEGATING_TO_AGENTS_STATE_DIR';
+/** Job ids, and the session ids of every supported agent. */
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const CLIENT_NAME = 'delegating-to-agents';
 export const CLIENT_VERSION = '0.3.0';
 
@@ -119,7 +124,10 @@ export interface JobError {
 export interface JobState {
   schemaVersion: number;
   jobId: string;
+  /** Finished job whose session this one continues. */
   parentJobId: string | null;
+  /** Job whose agent started this one; null when the user's own agent did. */
+  delegatedBy: string | null;
   agent: Agent;
   cwd: string;
   model: string | null;
@@ -190,7 +198,7 @@ export interface Adapter {
 export interface AdapterModule {
   createAdapter: (ctx: AdapterContext) => Adapter;
   /** Sessions open on a screen, which a job must not continue; null when the agent CLI refuses that itself. */
-  openSessionIds: ((env: NodeJS.ProcessEnv) => string[]) | null;
+  openSessionIds: ((env: NodeJS.ProcessEnv) => string[] | Promise<string[]>) | null;
 }
 
 /** Requests the CLI sends to a worker over the control socket. */

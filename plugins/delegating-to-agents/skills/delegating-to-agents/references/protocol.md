@@ -37,13 +37,13 @@ starting ─┬─> running ─┬─> cancelling ──> cancelled | failed(tim
 2. 2 秒待ってから stdin を閉じ、さらに 2 秒待ってプロセスグループに SIGTERM、2 秒後に SIGKILL。
 3. 通常完了のときも、stdin を閉じるところから行い、親が終了した後にグループ内に残ったプロセスにも SIGTERM → SIGKILL を送る。
 
-停止中に来た `cancel` は受け付け、同じ停止の完了を待つ。`cancel` は停止の最悪時間に余裕を足した時間だけ待ち、それでも終端にならなければ `worker_unreachable` を返す。
+停止中に来た `cancel` は受け付け、同じ停止の完了を待つ。`cancel` は、停止の最悪時間の最大段数分に余裕を足した時間だけ待ち、それでも終端にならなければ `worker_unreachable` を返す。
 
 SIGKILL の後もグループが残った場合は `failed` / `worker_error` とし、ロックは解放せずに残す（手動で確認してから、ロックファイルを扱う）。worker 自身が SIGTERM を受けたときは cancel として扱う。PID だけを根拠に、知らないプロセスを kill することはない。
 
 ## ロック
 
-- session ロック: `resume` と `start --session` のジョブが取る。キーは `<agent>:<sessionId>`。このスキルのジョブ同士の競合を防ぐ。利用者が画面で開いているセッションは、claude は `~/.claude/sessions/*.json`（PID が生きているもの）、agy は `agy conversations list` の `active` で見分け、ロックを取ってから `invalid_state` で拒否する。codex は app-server の `already has an active writer` エラーでジョブが失敗する。
+- session ロック: `resume` と `start --session` のジョブが取る。キーは `<agent>:<sessionId>`。このスキルのジョブ同士の競合を防ぐ。利用者が画面で開いているセッションは、claude は `~/.claude/sessions/*.json`（PID が生きていて、起動時刻が `procStart` と一致するもの）、agy は `agy conversations list` の `active` で見分け、`invalid_state` で拒否する。調べるのはロックを取る前で、このスキルのジョブが使っているセッションなら `locked` を優先する。codex は app-server の `already has an active writer` エラーでジョブが失敗する。
 - ロックを解放するのは、ロックファイルに記録された jobId のジョブだけ。古いロックを自動で回収することはない。
 
 ## 多段の委譲
@@ -54,8 +54,11 @@ SIGKILL の後もグループが残った場合は `failed` / `worker_error` と
 | --------------------------------- | ------------------------------------------------------ |
 | `DELEGATING_TO_AGENTS_DEPTH`      | 委譲先の段。利用者のエージェントが起動したジョブなら 1 |
 | `DELEGATING_TO_AGENTS_MAX_DEPTH`  | 段数の上限（`--max-depth`、既定 1、最大 3）            |
+| `DELEGATING_TO_AGENTS_JOB`        | 委譲先が属するジョブの jobId                           |
+| `DELEGATING_TO_AGENTS_STATE_DIR`  | state の保存場所。下の段は `--state-dir` が無ければこれを使う |
 
 - 次の段が上限を超える場合は `nested_delegation` で拒否する。`--max-depth` は引き継いだ上限までしか指定できない（`usage`）。
+- 委譲先が始めたジョブの state には、始めたジョブの jobId が `delegatedBy` として残る（`parentJobId` は再開元のジョブ）。キャンセルとタイムアウトでは、委譲先を止めた後に、`delegatedBy` が自分の未終了ジョブも `cancel` する。止められないジョブが残れば `failed` / `worker_error` とし、jobId を `error.message` に書く。委譲先が自分で終わったときは止めない。
 - 環境変数による制限は誤用を防ぐもので、シェルを自由に使える委譲先が意図的に書き換えることは防げない。
 
 ## CLI ごとの対応
@@ -73,12 +76,12 @@ SIGKILL の後もグループが残った場合は `failed` / `worker_error` と
 | 承認         | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` → `{decision: "decline"}` |
 | その他の要求 | JSON-RPC エラー -32601                                                                                         |
 
-- `sandbox: "workspace-write"`, `approvalPolicy: "on-request"`, `approvalsReviewer: "auto_review"`。サンドボックスの外に出る要求は Codex 自身が審査する。それでもクライアントに届いた承認要求は拒否し、`permission_denied` として events に残す。
+- `sandbox: "workspace-write"`, `approvalPolicy: "on-request"`, `approvalsReviewer: "auto_review"`。サンドボックスの外に出る要求は Codex 自身が審査する。応答にある実効値が違えば、依頼を送る前に `unsupported` で失敗させる。それでもクライアントに届いた承認要求は拒否し、`permission_denied` として events に残す。
 - `sessionId` は thread id、`activeTurnId` は turn id。`finalText` は `item/completed` の `agentMessage` の `text` を順に `\n\n` でつないだもの（reasoning は含めない）。
 
 ### Claude Code (`claude -p --input-format stream-json --output-format stream-json --verbose`)
 
-- 権限: `--permission-mode auto --permission-prompts none`。auto が判断できずに確認を求める操作は、CLI が拒否する。`system/init` の `permissionMode` が `auto` でなければ `unsupported` で失敗させる。
+- 権限: `--permission-mode auto --permission-prompts none`。auto が判断できずに確認を求める操作は、CLI が拒否する。auto が使えないと起動引数は黙って別の mode になるため、依頼を送る前に control_request `set_permission_mode` で `auto` を要求し、エラーなら `unsupported` で失敗させる。
 - 任意: `--model`, `--effort`, `--resume <sessionId>`。
 - 入力: `{"type":"user","message":{"role":"user","content":text},"parent_tool_use_id":null,"session_id":<既知の id または "">}`。
 - `system/init` の `session_id` を sessionId として保存する。`assistant` の text や tool_use は events にだけ残す。

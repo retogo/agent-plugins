@@ -48,7 +48,7 @@ test('T24b concurrent starts on the same session: exactly one wins', async () =>
     new Promise<Pick<RunResult, 'code' | 'json'>>((resolveRun) => {
       const p = spawn(process.execPath, [
         DELEGATE, 'start', '--agent', 'codex', '--cwd', sb.root, '--prompt-file', sb.prompt('HANG'),
-        '--session', 'thr-contended', '--state-dir', sb.stateDir,
+        '--session', '00000000-0000-4000-8000-000000000004', '--state-dir', sb.stateDir,
       ], { env: sb.env });
       let out = '';
       p.stdout.on('data', (c) => (out += c));

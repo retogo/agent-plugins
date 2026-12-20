@@ -4,6 +4,7 @@ import type { Json } from '../../skills/delegating-to-agents/scripts/lib/contrac
 
 const AGENT = 'agy';
 if (process.argv[2] === 'conversations') {
+  await delay(Number(process.env.FAKE_AGY_LIST_DELAY_MS ?? 0));
   // FAKE_AGY_CONVERSATIONS: JSON array of [id, status, title].
   const rows: [string, string, string][] = JSON.parse(process.env.FAKE_AGY_CONVERSATIONS ?? '[]');
   console.log(`Saved conversations: ${rows.length} (total 1.0 MB)\n`);
@@ -125,7 +126,7 @@ onLines(AGENT, (msg) => {
       });
       break;
     case 'session/new':
-      sessionId = 'agy-sess-1';
+      sessionId = '00000000-0000-4000-8000-000000000010';
       reply(id, sessionResult());
       break;
     case 'session/load':

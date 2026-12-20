@@ -43,7 +43,7 @@ test('T11b cancel during a stop already in progress waits for the same stop inst
 
 test('T25 dead worker is reported lost; lock is kept until cancel confirms worker and agent group are gone', async () => {
   const startHere = (prompt = 'HANG') =>
-    sb.start('codex', prompt, ['--session', 'thr-lost']);
+    sb.start('codex', prompt, ['--session', '00000000-0000-4000-8000-000000000003']);
   const { json } = startHere('STUBBORN');
   const st = await sb.waitStatus(json.jobId, 'running');
   process.kill(st.worker.pid!, 'SIGKILL');

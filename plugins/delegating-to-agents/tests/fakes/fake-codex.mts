@@ -33,6 +33,14 @@ const serverRequest = (method: string, params: object) =>
     send({ id, method, params });
   });
 
+/** FAKE_CODEX_REVIEWER: who really reviews approvals, whatever the client asked for. */
+const threadResult = () => ({
+  thread: { id: threadId },
+  approvalPolicy: 'on-request',
+  approvalsReviewer: process.env.FAKE_CODEX_REVIEWER ?? 'auto_review',
+  sandbox: { type: 'workspaceWrite' },
+});
+
 async function runTurn(text: string): Promise<void> {
   if (text.includes('SUCCESS')) {
     notify('item/completed', { threadId, turnId: turn?.id, item: { type: 'reasoning', id: 'r1', summary: ['secret thinking'], content: [] } });
@@ -77,13 +85,13 @@ onLines(AGENT, async (msg) => {
     case 'initialized':
       break;
     case 'thread/start':
-      threadId = 'thr-new';
+      threadId = '00000000-0000-4000-8000-000000000001';
       await delay(Number(process.env.FAKE_CODEX_THREAD_START_DELAY_MS ?? 0));
-      send({ id, result: { thread: { id: threadId } } });
+      send({ id, result: threadResult() });
       break;
     case 'thread/resume':
       threadId = params.threadId;
-      send({ id, result: { thread: { id: threadId } } });
+      send({ id, result: threadResult() });
       break;
     case 'turn/start': {
       const started = { id: `turn-${++turnSeq}` };

@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Detached per-job worker: owns one agent process group, the control socket, state.json and events.jsonl.
+import { spawn } from 'node:child_process';
 import { closeSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import type { Server } from 'node:net';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DelegateError,
   STOP_TIMINGS_MS,
@@ -20,13 +23,14 @@ import { serve } from './lib/ipc.mts';
 import { releaseLocks } from './lib/locks.mts';
 import { groupAlive, signalGroup, spawnAgent, waitUntil } from './lib/proc.mts';
 import { RpcError } from './lib/rpc.mts';
-import { EventLog, readState, writeState } from './lib/store.mts';
+import { EventLog, readState, unfinishedJobsStartedBy, writeState } from './lib/store.mts';
 
 type StopReason = 'cancelled' | 'timeout';
 /** What the job ends with: the agent's own outcome, or a cancellation, which only the worker decides. */
 type FinalOutcome = Omit<Outcome, 'status'> & { status: Outcome['status'] | 'cancelled' };
 
 const READY_FD = 3;
+const DELEGATE = join(dirname(fileURLToPath(import.meta.url)), 'delegate.mts');
 const {
   protocolCancelGrace: PROTOCOL_CANCEL_GRACE_MS,
   exitAfterInputClosed: EXIT_AFTER_INPUT_CLOSED_MS,
@@ -37,6 +41,8 @@ const {
 
 const [root, jobId] = process.argv.slice(2);
 let state = readState(root, jobId);
+// Cancelled before this process got to run.
+if (state.status !== 'starting') process.exit(0);
 const events = new EventLog(state.paths.events);
 const now = () => new Date().toISOString();
 
@@ -150,6 +156,24 @@ async function terminateProcessGroup() {
   }
 }
 
+/** Jobs run in process groups of their own, so stopping our agent does not reach the ones it started. */
+async function cancelNestedJobs(): Promise<string[]> {
+  const tried = new Set<string>();
+  for (;;) {
+    const unfinished = unfinishedJobsStartedBy(root, jobId);
+    const fresh = unfinished.filter((id) => !tried.has(id));
+    if (fresh.length === 0) return unfinished;
+    events.append('nested_cancel', { jobIds: fresh });
+    await Promise.all(
+      fresh.map((id) => {
+        tried.add(id);
+        const cancel = spawn(process.execPath, [DELEGATE, 'cancel', id, '--state-dir', root], { stdio: 'ignore' });
+        return new Promise((r) => cancel.once('close', r));
+      }),
+    );
+  }
+}
+
 function finalOutcome(): FinalOutcome | null {
   if (stopReason === 'cancelled') {
     return { status: 'cancelled', exitReason: 'cancelled', finalText: outcome?.finalText ?? null, error: null };
@@ -165,9 +189,10 @@ async function shutdown() {
   shuttingDown = true;
   await terminateProcessGroup();
   const processGone = !child?.pid || (childExited && !groupAlive(child.pid));
-  const final = processGone
-    ? finalOutcome()
-    : failureOutcome('worker_error', 'agent process group did not exit after SIGKILL; locks are kept');
+  const nestedLeft = stopReason ? await cancelNestedJobs() : [];
+  let final = finalOutcome();
+  if (nestedLeft.length > 0) final = failureOutcome('worker_error', `nested jobs could not be stopped: ${nestedLeft.join(', ')}`);
+  if (!processGone) final = failureOutcome('worker_error', 'agent process group did not exit after SIGKILL; locks are kept');
   update({ ...final, finishedAt: now() });
   events.append('job_finished', final);
   // A surviving agent may still write, so its locks stay until someone verifies it is gone.

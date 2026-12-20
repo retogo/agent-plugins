@@ -1,18 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "delegating-to-agents/state.schema.json",
-  "title": "delegating-to-agents job state (state.json, schemaVersion 2)",
+  "title": "delegating-to-agents job state (state.json, schemaVersion 3)",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schemaVersion", "jobId", "parentJobId", "agent", "cwd", "model", "effort",
+    "schemaVersion", "jobId", "parentJobId", "delegatedBy", "agent", "cwd", "model", "effort",
     "timeoutSec", "resumeSessionId", "sessionId", "activeTurnId", "status", "locks",
     "createdAt", "updatedAt", "finishedAt", "exitReason", "finalText", "error", "worker", "paths"
   ],
   "properties": {
-    "schemaVersion": { "const": 2 },
+    "schemaVersion": { "const": 3 },
     "jobId": { "type": "string", "minLength": 36 },
     "parentJobId": { "type": ["string", "null"] },
+    "delegatedBy": { "type": ["string", "null"] },
     "agent": { "enum": ["codex", "claude", "agy"] },
     "cwd": { "type": "string", "minLength": 1 },
     "model": { "type": ["string", "null"] },

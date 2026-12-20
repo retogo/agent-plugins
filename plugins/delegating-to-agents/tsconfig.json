@@ -3,7 +3,7 @@
     "noEmit": true,
     "strict": true,
     "module": "nodenext",
-    "target": "es2023",
+    "target": "ES2024",
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,

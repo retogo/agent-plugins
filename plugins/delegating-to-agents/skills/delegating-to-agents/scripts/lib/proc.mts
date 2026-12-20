@@ -1,5 +1,5 @@
 // Agent process lifecycle: own process group, JSONL stdout, group termination.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { AgentProcess, Json } from './contract.mts';
@@ -42,6 +42,12 @@ export function pidExists(pid: number): boolean {
   } catch (err) {
     return errnoCode(err) === 'EPERM';
   }
+}
+
+/** Start time of a process as `ps` prints it (C locale, UTC); null when it cannot be read. */
+export function processStartTime(pid: number): string | null {
+  const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+  return res.status === 0 ? res.stdout.trim() : null;
 }
 
 /** True while any process in the group exists. Only call with a pgid that a job's worker created. */

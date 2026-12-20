@@ -24,7 +24,7 @@ test('T04 codex success: start, status, result with agent messages only', async 
   assert.equal(result.json.status, 'completed');
   assert.equal(result.json.exitReason, 'completed');
   assert.equal(result.json.finalText, 'done: SUCCESS please review');
-  assert.equal(result.json.sessionId, 'thr-new');
+  assert.equal(result.json.sessionId, '00000000-0000-4000-8000-000000000001');
   assert.doesNotMatch(result.json.finalText, /secret thinking/);
 
   const sent = sb.fakeLog().filter((e) => e.agent === 'codex' && e.recv).map((e) => e.recv);
@@ -34,7 +34,7 @@ test('T04 codex success: start, status, result with agent messages only', async 
   assert.deepEqual(threadStart.params, { cwd: sb.root, ...AUTO_POLICY });
   const turnStart = sent.find((m) => m.method === 'turn/start');
   assert.equal('effort' in turnStart.params, false);
-  assert.equal(turnStart.params.threadId, 'thr-new');
+  assert.equal(turnStart.params.threadId, '00000000-0000-4000-8000-000000000001');
 
   assert.ok(sb.events(jobId).some((e) => e.type === 'job_finished'));
 });
@@ -50,7 +50,7 @@ test('T05 codex steer targets the active turn and is refused after the job ends'
   const done = await sb.waitTerminal(jobId);
   assert.equal(done.status, 'completed');
   assert.equal(done.finalText, 'steered: focus on tests');
-  const steerReq = sb.fakeLog().find((e) => e.recv?.method === 'turn/steer' && e.recv.params.threadId === 'thr-new');
+  const steerReq = sb.fakeLog().find((e) => e.recv?.method === 'turn/steer' && e.recv.params.threadId === '00000000-0000-4000-8000-000000000001');
   assert.equal(steerReq.recv.params.expectedTurnId, 'turn-1');
   assert.deepEqual(steerReq.recv.params.input, [{ type: 'text', text: 'focus on tests' }]);
 
@@ -110,7 +110,7 @@ test('T09 codex cancel interrupts the turn, waits for exit, then refuses further
   assert.equal(cancel.json.job.status, 'cancelled');
   assert.equal(cancel.json.job.exitReason, 'cancelled');
   const interrupt = sb.fakeLog().find((e) => e.recv?.method === 'turn/interrupt');
-  assert.deepEqual(interrupt.recv.params, { threadId: 'thr-new', turnId: 'turn-1' });
+  assert.deepEqual(interrupt.recv.params, { threadId: '00000000-0000-4000-8000-000000000001', turnId: 'turn-1' });
   const st = sb.state(jobId);
   assert.ok(!isAlive(-st.worker.childPgid!), 'agent process group must be gone');
   const types = sb.events(jobId).map((e) => e.type);
@@ -133,12 +133,12 @@ test('T12 codex resume reuses the explicit thread in a new job and leaves the pa
   const done = await sb.waitTerminal(childId);
   assert.equal(done.status, 'completed');
   assert.equal(done.parentJobId, parentId);
-  assert.equal(done.resumeSessionId, 'thr-new');
+  assert.equal(done.resumeSessionId, '00000000-0000-4000-8000-000000000001');
   assert.equal(done.cwd, sb.root);
   assert.equal(JSON.stringify(sb.state(parentId)), parentBefore);
 
   const resumeReq = sb.fakeLog().filter((e) => e.recv?.method === 'thread/resume').at(-1).recv;
-  assert.deepEqual(resumeReq.params, { threadId: 'thr-new', cwd: sb.root, ...AUTO_POLICY });
+  assert.deepEqual(resumeReq.params, { threadId: '00000000-0000-4000-8000-000000000001', cwd: sb.root, ...AUTO_POLICY });
 
   const running = sb.start('codex', 'HANG');
   await sb.waitStatus(running.json.jobId, 'running');
@@ -148,14 +148,14 @@ test('T12 codex resume reuses the explicit thread in a new job and leaves the pa
 });
 
 test('T34 codex start --session resumes the given thread', async () => {
-  const { json, code, stdout } = sb.start('codex', 'SUCCESS adopted', ['--session', 'thr-user']);
+  const { json, code, stdout } = sb.start('codex', 'SUCCESS adopted', ['--session', '00000000-0000-4000-8000-000000000002']);
   assert.equal(code, 0, stdout);
   const done = await sb.waitTerminal(json.jobId);
   assert.equal(done.status, 'completed');
   assert.equal(done.parentJobId, null);
-  assert.equal(done.resumeSessionId, 'thr-user');
+  assert.equal(done.resumeSessionId, '00000000-0000-4000-8000-000000000002');
   const resumeReq = sb.fakeLog().filter((e) => e.recv?.method === 'thread/resume').at(-1).recv;
-  assert.deepEqual(resumeReq.params, { threadId: 'thr-user', cwd: sb.root, ...AUTO_POLICY });
+  assert.deepEqual(resumeReq.params, { threadId: '00000000-0000-4000-8000-000000000002', cwd: sb.root, ...AUTO_POLICY });
 });
 
 test('T27 codex turn that completes in the same chunk as the turn/start response still finishes the job', async () => {
@@ -187,4 +187,14 @@ test('T12b resume after the parent job directory was removed is a usage error na
   const resumed = sb.run(['resume', first.json.jobId, '--prompt-file', sb.prompt('SUCCESS again')]);
   assert.equal(resumed.code, 2, resumed.stdout);
   assert.match(resumed.json.error.message, /does not exist/);
+});
+
+test('T41 codex without automatic review fails as unsupported before the prompt is sent', async () => {
+  const started = sb.start('codex', 'SUCCESS no auto', [], { env: { FAKE_CODEX_REVIEWER: 'user' } });
+  const done = await sb.waitTerminal(started.json.jobId);
+  assert.equal(done.status, 'failed');
+  assert.equal(done.exitReason, 'unsupported');
+  assert.match(done.error!.message, /auto_review/);
+  const prompts = sb.fakeLog().filter((e) => e.recv?.method === 'turn/start').map((e) => e.recv.params.input[0].text);
+  assert.ok(!prompts.includes('SUCCESS no auto'));
 });
