@@ -1,0 +1,15 @@
+{
+  "name": "crafting-3d-assets",
+  "version": "0.1.0",
+  "description": "Build 3D assets and scenes in Three.js or Blender and raise their render quality in reviewed stages, with numeric checks and an independent critic.",
+  "author": {
+    "name": "retogo"
+  },
+  "keywords": [
+    "3d",
+    "threejs",
+    "webgl",
+    "blender",
+    "rendering"
+  ]
+}

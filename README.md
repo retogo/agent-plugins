@@ -8,6 +8,7 @@
 | :--------------------------------------------------------------------- | :---------------------------- | :------------------------------------------------------------------------------------------- |
 | [`installing-agent-extensions`](./plugins/installing-agent-extensions) | `installing-agent-extensions` | 公開されている skill・MCP・plugin を、各エージェントの公式コマンドでまとめてインストールする |
 | [`delegating-to-agents`](./plugins/delegating-to-agents) | `delegating-to-agents` | Codex・Claude Code・Antigravity CLI に作業・レビュー・調査を委譲し、結果の取得、停止、再開を行う |
+| [`crafting-3d-assets`](./plugins/crafting-3d-assets) | `crafting-3d-assets` | Three.js・Blender で 3D アセットやシーンを作り、数値の検査と批評を挟みながら段階的に品質を上げる |
 
 ---
 
